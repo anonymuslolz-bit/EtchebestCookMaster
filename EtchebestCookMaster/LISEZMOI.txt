@@ -1,0 +1,15 @@
+Etchebest CookMaster 7.10.3 (WoW Forever, client 1.60.x)
+
+INSTALLATION
+1. Ferme complètement le jeu.
+2. Copie le dossier « EtchebestCookMaster » dans : World of Warcraft\_forever_\Interface\AddOns
+3. Relance le jeu et vérifie que l'addon est coché dans la liste des addons.
+
+UTILISATION
+- /ecm : ouvrir la fenêtre (ou le bouton spatule de la minimap)
+- /ecm dez : onglet Désenchantement
+- /ecm log : rapport à copier en cas de bug
+
+À INSTALLER AUSSI
+- Auctionator et/ou TradeSkillMaster : il en faut au moins un pour avoir des prix.
+- TradeSkillMaster est nécessaire pour les ventes par jour.

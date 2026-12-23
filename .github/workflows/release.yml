@@ -1,0 +1,19 @@
+name: Publier
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Zip et publication (une seule fois par version)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V=$(sed -n 's/^## Version: *//p' EtchebestCookMaster/EtchebestCookMaster.toc | tr -d '\r')
+          if gh release view "v$V" >/dev/null 2>&1; then echo "v$V existe"; exit 0; fi
+          zip -r EtchebestCookMaster.zip EtchebestCookMaster
+          gh release create "v$V" EtchebestCookMaster.zip --target "$GITHUB_SHA" --title "Etchebest CookMaster $V" --notes-file NOTES.md --latest

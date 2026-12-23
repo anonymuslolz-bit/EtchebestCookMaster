@@ -1,0 +1,9 @@
+## Interface: 16001
+## Title: Etchebest CookMaster
+## Notes: La rentabilité de tous les métiers (cuisine, alchimie, enchantement...), postes de travail inclus, et la liste de courses. Prix TSM ou Auctionator.
+## Author: toi
+## Version: 7.10.3
+## SavedVariables: EtchebestCookMasterDB, EtchebestProfitDB, CookProfitDB
+## OptionalDeps: TradeSkillMaster, Auctionator
+
+EtchebestCookMaster.lua

@@ -1,0 +1,4 @@
+- Désenchantement : achat à l'HV des objets rentables à dez, avec budget de session
+- Désenchantement : bilan des achats, des compos obtenues et du bénéfice, avec prix de vente conseillé
+- Recettes : le scan met aussi à jour le prix des objets fabriqués
+- Corrections du scan et des marges

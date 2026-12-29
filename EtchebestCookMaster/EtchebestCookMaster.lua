@@ -60,9 +60,11 @@ local DEFAULTS = {
     deQ4 = false,          -- ... épiques
     deOnly = false,        -- ... seulement ceux à désenchanter
     deMinSold = 1,         -- ventes par jour minimum (TSM, région) pour compter l'HV
+    deAuto = false,        -- achat pour dez : relancer le scan tout seul tant que rien n'est rentable
     deMargin = 20,         -- achat pour dez : marge minimum, en %
     deMaxPrice = 5,        -- ... prix maximum par objet, en or
     deBudget = 20,         -- ... budget d'une session, en or
+    slotGame = 3,          -- casino du dez : 1 lumière tournante, 2 bande qui défile, 3 rouleaux
     slotFree = false,      -- casino du dez : proposer aussi les objets non rentables
     slotVol = 5,           -- casino du dez : volume des sons, de 0 (muet) à 5
     deNexus = false,       -- ... compter la petite chance de cristal de nexus des objets bleus
@@ -1954,7 +1956,7 @@ local ACCENTS = {
 }
 local OPTION_KEYS = {
     "source", "tsmBuy", "tsmSell", "useVendor", "ahCut", "sellAdjust", "cordon", "cordonChance", "procMode",
-    "useStations", "minSold", "deQ2", "deQ3", "deQ4", "deOnly", "deMinSold", "deMargin", "deMaxPrice", "deBudget", "deNexus", "slotVol", "slotFree", "minProfit", "minRoi", "hideLoss", "hideMissing", "onlyCraftable",
+    "useStations", "minSold", "deQ2", "deQ3", "deQ4", "deOnly", "deMinSold", "deAuto", "deMargin", "deMaxPrice", "deBudget", "deNexus", "slotVol", "slotFree", "slotGame", "minProfit", "minRoi", "hideLoss", "hideMissing", "onlyCraftable",
     "showUnlearned", "sortBy", "sortDesc", "logMargin", "logBuy", "logAll", "logCrafts", "animations", "theme", "minimapHide", "dockTrade", "dockAH", "shopOwned", "shopBank", "showShop", "scale", "opacity",
 }
 
@@ -3268,6 +3270,19 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         a, b = a or 0, b or 999
         return math.min(a, b), math.max(a, b)
     end
+    -- Le scan en mémoire couvre-t-il les niveaux demandés ? (AS.rng : niveaux lus, nil = tous)
+    function AS.Covers()
+        if not AS.rng then return true end
+        local a, b = AS.Lvl()
+        return a and a >= AS.rng[1] and b <= AS.rng[2] or false
+    end
+    function AS.RngText(r) return r[1] <= 0 and "jusqu'au niveau " .. r[2] or r[2] >= 999 and "niveau " .. r[1] .. " et plus" or r[1] == r[2] and "niveau " .. r[1] or "niveaux " .. r[1] .. " à " .. r[2] end
+    -- L'HV filtre sur le niveau demandé pour porter l'objet, en général 5 de moins que le niveau d'objet : 3 niveaux de marge en plus
+    function AS.Req()
+        if not AS.rng then return end
+        local lo, hi = math.min(52, AS.rng[1] - 8), AS.rng[2]
+        return lo > 0 and lo or nil, hi < 60 and hi or nil
+    end
     function AS.InLvl(l) local a, b = AS.Lvl(); return not a or l >= a and l <= b end
     function AS.LvlText()
         local a, b = AS.Lvl()
@@ -3276,7 +3291,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
     function AS.LvlTip(owner)
         local T = EtchebestCookMasterTip
         T:SetOwner(owner, "ANCHOR_BOTTOMRIGHT"); T:AddLine("Chercher par niveau d'objet", 1, 1, 1)
-        T:AddLine("N'affiche que les annonces entre ces deux niveaux, et vérifie ces objets en priorité. Une case vide = pas de limite. Pas besoin de rescanner.", 0.8, 0.8, 0.8, true)
+        T:AddLine("N'affiche que les annonces entre ces deux niveaux, et le prochain scan ne lit que ces niveaux, donc il est plus rapide. Une case vide = pas de limite.", 0.8, 0.8, 0.8, true)
         T:AddLine("C'est le niveau de l'objet, pas celui demandé pour le porter : c'est lui qui décide des compos.", 1, 0.7, 0.36, true)
         T:AddLine(" ")
         T:AddDoubleLine("Niveau", "Poussière des verts", 0.56, 0.58, 0.61, 0.56, 0.58, 0.61)
@@ -3323,7 +3338,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         AS.rows, AS.queue, AS.todo, AS.count = rows, todo, #todo, count
     end
     -- Avancement du scan, de 0 à 1. L'HV ne dit pas combien d'objets il va envoyer : on se cale sur le scan précédent
-    function AS.Key() return (AS.want and AS.want[2] and "2" or "") .. (AS.want and AS.want[3] and "3" or "") .. (AS.want and AS.want[4] and "4" or "") end
+    function AS.Key() return (AS.want and AS.want[2] and "2" or "") .. (AS.want and AS.want[3] and "3" or "") .. (AS.want and AS.want[4] and "4" or "") .. (AS.rng and ":" .. AS.rng[1] .. "-" .. AS.rng[2] or "") end
     function AS.Frac()
         local n, st = AS.total or 0, AS.state
         if st == "mats" then return 0.01 end
@@ -3360,6 +3375,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
     end
     local function ScanStop(state, msg)
         AS.state, AS.pending, AS.waiting = state or "idle", nil, nil
+        AS.autoAt = GetTime() + (msg and 60 or 15)   -- scan automatique : pause plus longue après un souci ou une autre recherche
         AS.Bar()
         tick:SetScript("OnUpdate", nil)
         if msg then Chat(msg) end
@@ -3569,7 +3585,11 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         AS.want = {}
         for _, q in ipairs(list) do AS.want[q] = true end
         AS.keep = add and AS.time or nil   -- l'âge affiché reste celui de la partie la plus ancienne
-        if not add then AS.snap, AS.lots, AS.near, AS.have = {}, {}, {}, {} end
+        if not add then
+            AS.snap, AS.lots, AS.near, AS.have = {}, {}, {}, {}
+            local a, b = AS.Lvl()
+            AS.rng = a and { a, b } or nil   -- seuls ces niveaux sont lus ; une qualité ajoutée ensuite garde la même tranche
+        end
         AS.rows, AS.vals, AS.all, AS.late, AS.count = {}, {}, {}, {}, 0
         AS.fi, AS.idx, AS.cur, AS.total, AS.lateAt, AS.todo, AS.queue = 1, 0, nil, 0, nil, 0, {}
         if not add then AS.time = nil end
@@ -3594,10 +3614,60 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             local id = AS.want[q] and F and F[QN[q][2] .. "Quality"]
             if id then f[#f + 1] = id end
         end
-        Ask("SendBrowseQuery", { searchString = "", sorts = {}, filters = f, itemClassFilters = { { classID = 2 }, { classID = 4 } } })
+        local lo, hi = AS.Req()
+        if lo or hi then Log("scan HV limité : " .. AS.RngText(AS.rng) .. ", soit niveau requis " .. (lo or 0) .. " à " .. (hi or "max")) end
+        Ask("SendBrowseQuery", { searchString = "", sorts = {}, minLevel = lo, maxLevel = hi, filters = f, itemClassFilters = { { classID = 2 }, { classID = 4 } } })
         tick:SetScript("OnUpdate", Tick)
         RefreshDez()
     end
+
+    -- Scan automatique : 15 s après la fin d'un scan sans rien de rentable, on relance. L'achat reste toujours un clic.
+    -- S'arrête dès qu'une annonce apparaît, reprend quand la liste est vide, et fait une pause après 80 scans pour rien
+    AS.MAXAUTO = 80
+    function AS.AutoWhy()   -- nil si l'automatique peut tourner, sinon la raison
+        local S = state.deSess
+        if not DB.deAuto then return "off" end
+        if not S or not Hooks.AHOpen() or dv.view ~= "buy" or DB.tab ~= "de" or not frame:IsShown() then return "pause" end
+        if #AS.On() == 0 then return "pause" end
+        if S.spent >= S.budget then return "budget" end
+        if (AS.autoN or 0) >= AS.MAXAUTO then return "max" end
+    end
+    function AS.Auto()
+        C_Timer.After(1, AS.Auto)
+        if not dv or not DB.deAuto then AS.autoRun = nil; return end
+        local why = AS.AutoWhy()
+        if why == "pause" or Scanning() or AS.state == "prep" or state.deBuying then return end
+        if #AS.rows > 0 then
+            if AS.autoRun then
+                AS.autoRun, AS.autoN = nil, 0
+                Chat("scan auto : " .. (AS.count or 0) .. " annonce" .. ((AS.count or 0) > 1 and "s rentables" or " rentable") .. " !")
+                local v = DB.slotVol or 5   -- son de gros gain du Casino, à son volume
+                if v > 0 and PlaySoundFile then pcall(PlaySoundFile, MEDIA .. "sl_big" .. (v < 5 and "_" .. v or "") .. ".ogg", "Master") end
+                if FlashClientIcon then pcall(FlashClientIcon) end
+            end
+            AS.autoAt = math.max(AS.autoAt or 0, GetTime() + 5)   -- liste vidée : on laisse 5 s avant de repartir
+            return
+        end
+        if not why and next(AS.have) and AS.Covers() and #AS.Missing() == 0 and AS.todo > 0 and (AS.autoV or 0) < 5 then
+            AS.autoRun, AS.autoV = true, (AS.autoV or 0) + 1   -- d'abord les objets du scan qui n'ont pas encore été vérifiés
+            Verify()
+            return
+        end
+        if not why and GetTime() >= (AS.autoAt or 0) then
+            AS.autoRun, AS.autoN, AS.autoV = true, (AS.autoN or 0) + 1, 0
+            ScanStart()
+            return
+        end
+        if dv.empty:IsShown() then dv.empty:SetText(AS.emptyT .. AS.AutoText()) end
+    end
+    function AS.AutoText()
+        local why = AS.AutoWhy()
+        if why == "off" or why == "pause" or Scanning() then return "" end
+        if why == "budget" then return "\n\nScan auto arrêté : budget de la session atteint." end
+        if why == "max" then return "\n\nScan auto en pause après " .. AS.MAXAUTO .. " scans sans rien trouver. Clique sur « Rescanner » pour reprendre." end
+        return string.format("\n\nScan auto : prochain scan dans %d s.", math.max(0, math.ceil((AS.autoAt or 0) - GetTime())))
+    end
+    C_Timer.After(1, AS.Auto)
 
     -- Achat en un clic. Une annonce a un prix fixe : on achète exactement celle affichée, ou rien.
     -- La somme est réservée sur le budget dès le clic, et rendue seulement si l'achat échoue.
@@ -4139,12 +4209,12 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
     -----------------------------------------------------------------
     -- Vue « Casino » : une machine à sous qui montre le vrai résultat du désenchantement
     -----------------------------------------------------------------
-    -- L'addon n'invente rien : les rouleaux tournent pendant le sort, puis s'arrêtent sur ce que le jeu a donné.
-    local SL = { state = "idle", hist = {}, sum = 0, n = 0, wins = 0, reels = {}, bulbs = {}, sb = {}, coins = {}, H = 76, V = 18 }
+    -- L'addon n'invente rien : les rouleaux (ou la bande, ou la lumière) tournent pendant le sort, puis s'arrêtent sur ce que le jeu a donné.
+    local SL = { state = "idle", hist = {}, sum = 0, n = 0, wins = 0, reels = {}, bulbs = {}, sb = {}, coins = {}, sp = { p = 0, seq = {}, t = {} }, tl = {}, pk = {}, H = 76, V = 16 }
     BL.slot = SL
     local TIERS = {
         lose = { "Perdu", { 0.97, 0.44, 0.44 }, 1, 0 }, even = { "Remboursé", { 0.93, 0.94, 0.95 }, 2, 0 }, small = { "Petit gain", { 0.93, 0.94, 0.95 }, 2, 0 },
-        win = { "Gagné !", { 0.29, 0.87, 0.50 }, 3, 14 }, big = { "Gros gain !", { 1, 0.81, 0.29 }, 3, 40 }, jack = { "JACKPOT !", { 1, 0.81, 0.29 }, 3, 90 },
+        win = { "Gagné !", { 0.29, 0.87, 0.50 }, 3, 12 }, big = { "Gros gain !", { 1, 0.81, 0.29 }, 3, 22 }, jack = { "JACKPOT !", { 1, 0.81, 0.29 }, 3, 36 },
     }
     function SL.Play(name)
         local v = DB.slotVol or 5
@@ -4152,6 +4222,32 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         -- le jeu ne laisse pas régler le volume d'un son : chacun existe en 5 niveaux
         local ok, _, h = pcall(PlaySoundFile, MEDIA .. "sl_" .. name .. (v < 5 and "_" .. v or "") .. ".ogg", "SFX")
         return ok and h or nil
+    end
+    -- Ambiance néon : rose et bleu ; le bleu devient doré pendant le BONUS
+    SL.PINK, SL.CYAN, SL.GOLD = { 1, 0.31, 0.69 }, { 0.16, 0.84, 1 }, { 1, 0.80, 0.25 }
+    -- Tube lumineux autour d'un cadre : un trait net et un halo fait de traits de plus en plus pâles
+    function SL.Tube(f)
+        local T = {}
+        local function Ring(o, th, a)
+            for _, e in ipairs({ { "TOPLEFT", "TOPRIGHT", -o, o, o, o }, { "BOTTOMLEFT", "BOTTOMRIGHT", -o, -o, o, -o },
+                { "TOPLEFT", "BOTTOMLEFT", -o, o, -o, -o }, { "TOPRIGHT", "BOTTOMRIGHT", o, o, o, -o } }) do
+                local t = f:CreateTexture(nil, "BORDER")
+                t:SetPoint(e[1], e[3], e[4]); t:SetPoint(e[2], e[5], e[6])
+                if e[2] == "TOPRIGHT" or e[1] == "BOTTOMLEFT" and e[2] == "BOTTOMRIGHT" then t:SetHeight(th) else t:SetWidth(th) end
+                t.a = a; T[#T + 1] = t
+            end
+        end
+        for i = 1, 7 do Ring(i * 2, 2, 0.42 * (1 - i / 8) ^ 1.5) end
+        for i = 1, 5 do Ring(-i * 2, 2, 0.30 * (1 - i / 6) ^ 1.5) end
+        Ring(0, 2, 1)
+        return function(c) for _, t in ipairs(T) do t:SetColorTexture(c[1], c[2], c[3], 1); t:SetAlpha(t.a) end end
+    end
+    function SL.Pink(b)   -- bouton actif en rose, quel que soit le thème de l'addon
+        local set, c = b.SetActive, SL.PINK
+        function b.SetActive(self, a)
+            set(self, a)
+            if a then self:SetBackdropColor(0.46, 0.18, 0.36, 1); self:SetBackdropBorderColor(c[1], c[2], c[3], 1) end
+        end
     end
     function SL.Tier(k, v, base, free)
         if k == 20725 then return "jack" end
@@ -4172,10 +4268,33 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         SortList(out)
         return out
     end
+    -- Compos possibles de l'objet en jeu, la plus probable d'abord : { id, chance }
+    function SL.SetItem(e, fresh)
+        local pool, sum = {}, 0
+        for _, l in ipairs(e and e.lots or {}) do pool[#pool + 1] = { l[1], l[3] } end
+        table.sort(pool, function(a, b) if a[2] ~= b[2] then return a[2] > b[2] end return a[1] < b[1] end)
+        for _, l in ipairs(pool) do sum = sum + l[2] end
+        local sig = {}
+        for i, l in ipairs(pool) do sig[i] = l[1] .. ":" .. l[2] end
+        sig = table.concat(sig, ",")
+        if sig ~= SL.sig then
+            SL.sig, SL.pool, SL.poolN = sig, pool, sum
+            for _, r in ipairs(SL.reels) do r.seq, r.mark = {}, nil; SL.Draw(r) end
+            SL.sp.seq = {}; SL.DrawStrip()
+        elseif not fresh and not SL.lit then return end
+        SL.lit = nil
+        SL.Tiles()
+    end
+    -- Case c d'un rouleau ou de la bande : tirée au sort parmi les compos possibles, selon leurs vraies chances
     function SL.Mat(r, c)
         local id = r.seq[c]
         if not id then
-            repeat id = MATS[math.random(#MATS)] until id ~= r.seq[c - 1] and id ~= r.seq[c + 1]
+            local pool = SL.pool
+            if pool and #pool > 0 then
+                local x = math.random() * SL.poolN
+                id = pool[1][1]
+                for _, l in ipairs(pool) do x = x - l[2]; if x < 0 then id = l[1]; break end end
+            else id = MATS[math.random(#MATS)] end
             r.seq[c] = id; r.seq[c - 12] = nil
         end
         return id
@@ -4197,7 +4316,6 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             t:SetSize(z, z); t:SetAlpha(al)
         end
     end
-    function SL.Glow(r, on) for _, t in ipairs(r.hot) do t:SetShown(on) end end
 
     -- Ampoules : défilent au repos et pendant le tour, clignotent quand on gagne, s'éteignent quand on perd (jamais plus de 3 éclats par seconde)
     function SL.Bulbs(force)
@@ -4210,8 +4328,8 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         for j = 1, #SL.bulbs + #SL.sb do
             local i = j > #SL.bulbs and j - #SL.bulbs or j
             local t = j > #SL.bulbs and SL.sb[i] or SL.bulbs[i]
-            local on, r, g, b = (i - ph) % 3 == 0, 1, 0.83, 0.42
-            if SV.on then r, g, b = 0.45, 0.68, 1 end
+            local on, r, g, b = (i - ph) % 3 == 0, 0.62, 0.95, 1
+            if SV.on then r, g, b = 1, 0.86, 0.45 elseif j > #SL.bulbs then r, g, b = 1, 0.66, 0.88 end
             if mode == "lose" then on = false
             elseif mode == "win" or mode == "big" or mode == "jack" then
                 on = (i + ph) % 2 == 0
@@ -4220,21 +4338,23 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
                     if i % 3 == 0 then r, g, b = 1, 0.42, 0.84 elseif i % 3 == 1 then r, g, b = 0.42, 0.89, 1 end
                 end
             end
-            if on then PaintTex(t, r, g, b, 1) else PaintTex(t, 0.55, 0.36, 0.14, 0.45) end
+            if on then PaintTex(t, r, g, b, 1) else PaintTex(t, 0.42, 0.36, 0.58, 0.45) end
         end
     end
     function SL.Frame()   -- couleur du cadre de la machine
-        if SL.bon ~= SV.on then   -- mode BONUS : enseigne et machine passent au bleu arcanique
-            SL.bon = SV.on
+        if SL.bon ~= (SV.on or false) then   -- mode BONUS : enseigne et machine passent au doré
+            SL.bon = SV.on or false
             SL.neon:SetText(SV.on and "B O N U S" or "C A S I N O")
-            SL.neon:SetTextColor(SV.on and 0.86 or 1, SV.on and 0.93 or 0.91, SV.on and 1 or 0.80, 1)
-            PaintTex(SL.neonG, SV.on and 0.30 or 1, SV.on and 0.45 or 0.45, SV.on and 1 or 0.14, SV.on and 0.95 or 0.7)
-            for _, w in ipairs({ SL.cab, SL.mar }) do w:SetBackdropColor(SV.on and 0.10 or 0.27, SV.on and 0.09 or 0.06, SV.on and 0.30 or 0.10, 1) end
+            local b = SV.on and SL.GOLD or SL.CYAN
+            SL.neon:SetTextColor(SV.on and 1 or 0.85, SV.on and 0.95 or 0.98, SV.on and 0.80 or 1, 1)
+            PaintTex(SL.neonG, b[1], b[2], b[3], 0.55)
         end
         local fx = SL.state == "idle" and SL.fx or nil
-        local c = fx == "win" and TIERS.win[2] or (fx == "big" or fx == "jack") and TIERS.big[2] or fx == "lose" and { 0.36, 0.33, 0.32 } or SV.on and { 0.45, 0.62, 1 } or C.accent
-        SL.cab:SetBackdropBorderColor(c[1], c[2], c[3], 1); SL.mar:SetBackdropBorderColor(c[1], c[2], c[3], 1)
+        local c = fx == "win" and TIERS.win[2] or (fx == "big" or fx == "jack") and TIERS.big[2] or fx == "lose" and { 0.36, 0.33, 0.32 } or SV.on and SL.GOLD or SL.CYAN
+        SL.cab:SetBackdropBorderColor(c[1], c[2], c[3], 1); SL.cabT(c)
+        SL.sideT((fx == "win" or fx == "big" or fx == "jack") and c or SL.PINK)
         for _, t in ipairs(SL.line) do t:SetColorTexture(c[1], c[2], c[3], fx and 1 or 0.45) end
+        for _, t in ipairs(SL.sp.mk) do t:SetColorTexture(c[1], c[2], c[3], fx and 1 or 0.8) end
         local ray = fx == "jack" and 0.42 or fx == "big" and 0.24 or 0
         PaintTex(SL.ray, 1, 0.81, 0.29, ray); SL.ray:SetShown(ray > 0)
         local halo = fx == "jack" and 0.55 or fx == "big" and 0.4 or fx == "win" and 0.3 or 0
@@ -4250,7 +4370,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             end
             local a = math.random() * 2 * math.pi
             c.x, c.y, c.vx, c.vy = 0, 0, math.cos(a) * (60 + math.random() * 200), 120 + math.random() * 260
-            c.life, c.wait = 1.4 + math.random() * 0.7, n > 20 and math.random() * 0.9 or 0
+            c.life, c.wait = 0.8 + math.random() * 0.4, n > 12 and math.random() * 0.25 or 0
             c.t:Hide()
         end
     end
@@ -4271,7 +4391,10 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
     end
 
     function SL.Idle()   -- arrête tout sans résultat
-        for i, r in ipairs(SL.reels) do r.mode, r.mark, r.target = nil, nil, nil; r.p = math.floor(r.p + 0.5); SL.Glow(r, false); SL.Draw(r) end
+        for i, r in ipairs(SL.reels) do r.mode, r.mark, r.target = nil, nil, nil; r.p = math.floor(r.p + 0.5); SL.Draw(r) end
+        local sp = SL.sp
+        sp.mode, sp.mark, sp.target, sp.p = nil, nil, nil, math.floor(sp.p + 0.5)
+        SL.DrawStrip(); SL.Light(0)
         SL.state = "idle"
     end
     -- Valeur de l'objet : prix payé, sinon la meilleure vente possible (HV si l'objet se vend vraiment, ou marchand), nette elle aussi
@@ -4281,42 +4404,86 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         local base = paid or math.max(ah, npc)
         return base, paid and "paid" or base <= 0 and "none" or ah >= npc and "ah" or "npc"
     end
-    -- Case finale de chaque rouleau : k sur les rouleaux gagnants, autre chose ailleurs
-    function SL.Layout(k, tier)
-        local same = TIERS[tier][3]
-        local at = same == 1 and { false, true, false } or same == 2 and { true, true, false } or { true, true, true }
-        local used, ids = { [k] = true, [20725] = true }, {}
-        for i = 1, 3 do
-            local id = k
-            if not at[i] then repeat id = MATS[math.random(#MATS)] until not used[id]; used[id] = true end
-            ids[i] = id
+    -- Jeu 2 : la bande. Les compos défilent de droite à gauche et freinent dans le cadre du milieu
+    function SL.DrawStrip()
+        local sp = SL.sp
+        if not sp.f then return end
+        local b = math.floor(sp.p) - 3
+        for c = b, b + 6 do
+            local t = sp.t[c % 7 + 1]
+            local id = SL.Mat(sp, c)
+            if t.id ~= id then t.id = id; t:SetTexture(SL.Icon(id)) end
+            t:SetPoint("CENTER", sp.f, "CENTER", (c - sp.p) * 110, 0)
+            local hit = sp.mark and c == sp.target
+            local z = hit and 68 + 12 * math.abs(math.sin(math.min(SL.since or 9, 1.5) * 2 * math.pi)) or 68
+            t:SetSize(z, z); t:SetAlpha(sp.mark and not hit and 0.35 or 1)
         end
-        return at, ids, same
     end
-    -- Le résultat n'est connu qu'à la fin du sort. Pendant le sort, les deux premiers rouleaux s'arrêtent déjà
-    -- sur le tirage le plus probable ; si le jeu donne autre chose, ils repartent.
-    function SL.Guess(e)
-        SL.guess, SL.three = nil, false
-        local best
-        for _, l in ipairs(e.lots or {}) do if not best or l[3] > best[3] then best = l end end
-        if not best then return end
-        local q = math.max(1, math.floor(best[2] / math.max(0.01, best[3] / 100) + 0.5))   -- quantité quand ce lot tombe
-        local p = GetAHPrice(best[1], "sell")
-        local tier = SL.Tier(best[1], p and Net(p * q), (SL.Base(e)), not SL.paid)
-        local _, ids, same = SL.Layout(best[1], tier)
-        SL.guess, SL.three = ids, same == 3
+    -- Jeu 1 : une case par compo possible, la lumière passe de l'une à l'autre
+    function SL.Tiles(won, tier, q)
+        local pool = SL.pool or {}
+        local n = math.min(3, #pool)
+        local at
+        for i = 1, n do if won and pool[i][1] == won then at = i end end
+        SL.nT = n
+        for i, t in ipairs(SL.tl) do
+            local l = pool[i]
+            if won and not at and i == math.max(1, n) then l = { won, 0 }; at = i end   -- compo inattendue : montrée quand même
+            t:SetShown(l and true or false)
+            if l then
+                t:SetPoint("CENTER", SL.tf, "CENTER", (i - (math.max(1, n) + 1) / 2) * 172, 0)
+                t.icon:SetTexture(SL.Icon(l[1]))
+                t.name:SetText(ItemName(l[1]))
+                t.sub:SetText(won and at == i and "reçu : " .. (q or 1) or (string.format("%.1f", l[2]):gsub("%.0$", ""):gsub("%.", ",")) .. " %")
+                t.id, t.pct = l[1], l[2]
+                SL.Tile1(t, won and (at == i and (tier == "lose" and "lose" or (tier == "big" or tier == "jack") and "gold" or "win") or "dim") or nil)
+            end
+        end
     end
+    function SL.Tile1(t, look)
+        local bg, bo, al, gl = t.pct >= 50 and { 0.14, 0.155, 0.175 } or t.pct >= 10 and { 0.18, 0.165, 0.27 } or { 0.35, 0.24, 0.07 }, { 0.25, 0.27, 0.31 }, 1, 0
+        local h = { 1, 0.75, 0.38 }
+        if look == "on" then bo, gl = { 1, 0.95, 0.81 }, 0.55
+        elseif look == "win" then bg, bo, h, gl = { 0.11, 0.35, 0.22 }, { 0.37, 0.88, 0.56 }, { 0.37, 0.88, 0.56 }, 0.5
+        elseif look == "lose" then bg, bo = { 0.33, 0.14, 0.165 }, { 1, 0.48, 0.48 }
+        elseif look == "gold" then bg, bo, h, gl = { 0.48, 0.33, 0.09 }, { 1, 0.84, 0.42 }, { 1, 0.81, 0.29 }, 0.6
+        elseif look == "dim" then al = 0.3 end
+        t:SetBackdropColor(bg[1], bg[2], bg[3], 1); t:SetBackdropBorderColor(bo[1], bo[2], bo[3], 1)
+        PaintTex(t.glow, h[1], h[2], h[3], gl); t:SetAlpha(al)
+        local z = (look == "win" or look == "gold") and 84 or 72
+        t.icon:SetSize(z, z)
+    end
+    function SL.Light(i)   -- allume la case i (0 : aucune)
+        SL.cur = i
+        if SL.state ~= "idle" then SL.Sync(SL.tl[i] and SL.tl[i].id) end
+        for k = 1, SL.nT or 0 do SL.Tile1(SL.tl[k], k == i and "on" or nil) end
+    end
+    -- Affiche le jeu choisi, et ses mini cases
+    function SL.Game()
+        local g = DB.slotGame
+        if g ~= 1 and g ~= 2 then g = 3 end
+        SL.g = g
+        for _, r in ipairs(SL.reels) do r.f:SetShown(g == 3) end
+        for _, t in ipairs(SL.line) do t:SetShown(g == 3) end
+        SL.tf:SetShown(g == 1); SL.sp.f:SetShown(g == 2)
+        for i, b in ipairs(SL.pk) do b:SetActive(i == g) end
+        SL.pkT:SetText(SL.GAMES[g][1])
+    end
+    SL.GAMES = { { "Lumière", "Une case par compo possible. La lumière tourne et s'arrête sur la tienne." },
+        { "Bande", "Les compos défilent et freinent dans le cadre. Une compo rare passe rarement." },
+        { "Rouleaux", "Trois rouleaux qui s'arrêtent ensemble sur ta compo." } }
     function SL.Start(e)
         local b = BL.Open(e.id, e.link)
         SL.e, SL.paid, SL.since, SL.fx, SL.res, SL.t0 = e, b and b.price or nil, nil, nil, nil, GetTime()
         SL.c0, SL.c1, SL.k, SL.hold = nil, nil, 0, nil
         SL.state = "wait"
         for _, c in ipairs(SL.coins) do c.life = nil; c.t:Hide() end
+        SL.SetItem(e, true)
         for _, r in ipairs(SL.reels) do r.mode, r.mark, r.target = "run", nil, nil end
+        SL.sp.mode, SL.sp.mark, SL.sp.target, SL.nextL = "run", nil, nil, 0
         if SL.snd and StopSound then pcall(StopSound, SL.snd) end
         SL.snd = nil
         SL.Play("lever")
-        SL.Guess(e)
         SL.Refresh()
     end
     -- Le jeu a donné le résultat (appelé par le bilan)
@@ -4334,35 +4501,30 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         SL.out = { k = k, q = q, got = got, val = b.val, tier = tier, gain = b.val and b.val - base or nil,
             base = base, from = from }
         SL.state, SL.t1 = "show", GetTime()
-        local at, ids, same = SL.Layout(k, tier)
-        local again = 0
-        for i, r in ipairs(SL.reels) do
-            local ok = i < 3 and r.mode ~= "run" and r.target and (at[i] and r.final == k or not at[i] and r.final ~= k)
-            r.hit = at[i]
-            if not ok then
-                if r.mode ~= "run" then again = again + 1; r.mode = "run"; SL.Play("lever") end   -- mauvaise prévision : ce rouleau repart
-                r.final, r.go = ids[i], again * 0.4 + (i == 3 and 0.05 or 0)
-                r.far = i == 3 and same == 3 and (again > 0 and 13 or 6) or 4
-            end
-        end
-        SL.three = same == 3
-        if again > 0 then SL.Glow(SL.reels[3], false) end
+        -- même durée pour tous les lots, petits ou gros : 0,2 à 0,6 s
+        for i, r in ipairs(SL.reels) do r.final, r.far, r.time = k, 2, 0.2 + i * 0.1; SL.Aim(r) end
+        SL.sp.final, SL.sp.far, SL.sp.time = k, 2, 0.6; SL.Aim(SL.sp)
+        SL.nextL = 0
         if DB.animations == false or not SL.f:IsVisible() then SL.Finish() end
     end
     function SL.Aim(r)   -- commence à freiner vers la case finale
         r.p0, r.target = r.p, math.ceil(r.p) + r.far
         r.seq[r.target] = r.final
-        if r.seq[r.target - 1] == r.final then r.seq[r.target - 1] = nil end
-        r.time, r.el, r.mode = 3 * (r.target - r.p0) / SL.V, 0, "stop"
+        r.el, r.mode = 0, "stop"
+    end
+    function SL.Brake(r, dt)   -- renvoie vrai quand la case finale est atteinte
+        r.el = r.el + dt
+        local u = math.min(1, r.el / r.time)
+        r.p = r.p0 + (r.target - r.p0) * (1 - (1 - u) ^ 2)
+        if u >= 1 then r.p, r.mode = r.target, nil; return true end
     end
     function SL.Finish()   -- dernière image : résultat affiché, compté, bouton rendu
         local o = SL.out
         if SL.state ~= "show" or not o then return end
-        for _, r in ipairs(SL.reels) do
-            if r.mode == "run" then SL.Aim(r) end
-            r.p, r.mode, r.mark = r.target, nil, r.hit and "hit" or "dim"
-            SL.Glow(r, false)
-        end
+        for _, r in ipairs(SL.reels) do r.p, r.mode, r.mark = r.target, nil, "hit" end
+        SL.sp.p, SL.sp.mode, SL.sp.mark = SL.sp.target, nil, true
+        SL.lit = true
+        SL.Tiles(o.k, o.tier, o.q)
         SL.state, SL.fx, SL.since, SL.out = "idle", o.tier, 0, nil
         local T, names = TIERS[o.tier], {}
         for _, g in ipairs(o.got) do names[#names + 1] = g[2] .. " × " .. ItemName(g[1]) end
@@ -4371,13 +4533,15 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             o.from == "paid" and SL.e.name .. " payé " .. Money(o.base) or o.from == "ah" and string.format("%s : %s à l'HV, %s après commission", SL.e.name, Money(o.base / (1 - AHCut())), Money(o.base))
                 or o.from == "npc" and SL.e.name .. " : " .. Money(o.base) .. " chez le marchand" or SL.e.name .. " : invendable, tout est gagné" }
         SL.n = SL.n + 1
-        if o.gain then SL.sum = SL.sum + o.gain; if o.gain > 0 then SL.wins = SL.wins + 1 end end
+        SL.from = SL.shown or SL.sum
+        if o.gain then SL.sum = SL.sum + o.gain; SL.roll = 0; SL.best = math.max(SL.best or 0, o.gain); if o.gain > 0 then SL.wins = SL.wins + 1 end end
         table.insert(SL.hist, 1, { q = o.q, k = o.k, gain = o.gain, e = SL.e, text = table.concat(names, ", ") }); SL.hist[6] = nil
         SL.won, SL.hold = o.k, 2.6   -- la ligne gagnante reste allumée un instant dans « Ce que tu peux gagner »
         SL.last = SL.e
         SL.snd = SL.Play(o.tier == "small" and "even" or o.tier)
         if DB.animations ~= false and SL.f:IsVisible() then SL.Coins(T[4]) end
         for _, r in ipairs(SL.reels) do SL.Draw(r) end
+        SL.DrawStrip()
         SL.Refresh()
     end
     function SL.Fail()
@@ -4399,13 +4563,23 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         SL.put:SetShown(show)
         local k = left and left / SV.LAST or SV.on and 1 or wait > 0 and 1 - math.min(1, wait / 3600) or 0
         SL.rf:SetWidth(math.max(1, k * 227)); SL.rf:SetShown(k > 0)
-        if SV.on then PaintTex(SL.rf, 0.25, 0.41, 0.85, 1) elseif left then PaintTex(SL.rf, 0.55, 0.35, 0.12, 1) else PaintTex(SL.rf, 0.24, 0.27, 0.31, 1) end
+        if SV.on then PaintTex(SL.rf, 0.55, 0.40, 0.08, 1) elseif left then PaintTex(SL.rf, 0.55, 0.35, 0.12, 1) else PaintTex(SL.rf, 0.24, 0.27, 0.31, 1) end
         local g = ready and not SV.on
         SL.rb:SetBackdropColor(g and 0.10 or 0.09, g and 0.21 or 0.11, g and 0.15 or 0.17, 1)
     end
     function SL.Rows()   -- cache les blocs qui dépasseraient en bas quand la fenêtre est petite
-        local h = (SL.host:GetHeight() or 0) - (SL.off == 1 and 36 or 0)
-        SL.pay:SetShown(h >= 268); SL.hsF:SetShown(h >= 360); SL.nxF:SetShown(h >= 432)
+        local H = SL.host:GetHeight() or 0
+        local h = H - (SL.off == 1 and 34 or 0)
+        SL.pay:SetShown(h >= 294); SL.hsF:SetShown(h >= 368); SL.nxF:SetShown(h >= 426)
+        if H > 40 and H ~= SL.bh then   -- ampoules réparties sur tout le tour du cadre
+            SL.bh = H
+            local W, n = 275, 0
+            local function Put(x, y) n = n + 1; SL.sb[n]:SetPoint("CENTER", SL.host, "TOPLEFT", x, -y) end
+            for i = 0, 7 do Put(9 + (W - 18) * i / 7, 9) end
+            for i = 1, 16 do Put(W - 9, 9 + (H - 18) * i / 17) end
+            for i = 7, 0, -1 do Put(9 + (W - 18) * i / 7, H - 9) end
+            for i = 16, 1, -1 do Put(9, 9 + (H - 18) * i / 17) end
+        end
     end
     -- Montant court pour les petites cases : une seule unité
     function SL.Short(v)
@@ -4429,6 +4603,8 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             local l = lots[i]
             r:SetShown(l and true or i == 1)
             r.icon:SetShown(l and true or false); r.edge:SetShown(l and true or false)
+            r.id, r.on = l and l[1] or nil, nil
+            r.glow:SetAlpha(0)
             if l then
                 local pct = l[3]
                 local q = l[2] == 0 and 1 or l[2] / math.max(0.0001, pct / 100)
@@ -4441,12 +4617,11 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
                     (math.abs(q - 1) < 0.05 and "1" or "environ " .. (string.format("%.1f", q):gsub("%.0$", ""):gsub("%.", ","))))
                 r.val:SetText(v and SL.Gain(Net(v * q) - base) or "|cffadb5c2?|r")
                 if hit and h then r.sub:SetText("reçu : " .. h.q); r.val:SetText(h.gain and SL.Gain(h.gain) or "|cffadb5c2?|r") end
-                if hit and h and (h.gain or 0) < 0 then r:SetBackdropColor(0.30, 0.10, 0.12, 1); r:SetBackdropBorderColor(0.97, 0.44, 0.44, 1)
-                elseif hit then r:SetBackdropColor(0.13, 0.38, 0.23, 1); r:SetBackdropBorderColor(0.49, 1, 0.66, 1)
-                else
-                    if kind == 1 then r:SetBackdropColor(0.15, 0.17, 0.19, 1) elseif kind == 2 then r:SetBackdropColor(0.18, 0.165, 0.27, 1) else r:SetBackdropColor(0.40, 0.27, 0.08, 1) end
-                    if kind == 3 then r:SetBackdropBorderColor(0.72, 0.51, 0.17, 1) else r:SetBackdropBorderColor(0.25, 0.27, 0.31, 1) end
-                end
+                r.bg = kind == 1 and { 0.10, 0.085, 0.145, 1 } or kind == 2 and { 0.16, 0.11, 0.27, 1 } or { 0.33, 0.20, 0.08, 1 }
+                r.bo = kind == 3 and { 0.72, 0.51, 0.17, 1 } or { 0.29, 0.23, 0.42, 1 }
+                if hit and h and (h.gain or 0) < 0 then r.bg, r.bo = { 0.33, 0.10, 0.14, 1 }, { 1, 0.48, 0.48, 1 }
+                elseif hit then r.bg, r.bo = { 0.50, 0.35, 0.09, 1 }, { 1, 0.95, 0.77, 1 }; SL.hot = r end
+                r:SetBackdropColor(unpack(r.bg)); r:SetBackdropBorderColor(unpack(r.bo))
                 r:SetAlpha(won and not hit and 0.45 or 1)
             elseif i == 1 then
                 r.name:SetText(e and "Résultat inconnu" or "Aucun objet"); r.sub:SetText(e and "pour ce niveau d'objet" or "à désenchanter"); r.val:SetText("")
@@ -4454,13 +4629,18 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             end
         end
     end
-    function SL.Side(list)   -- remplit la colonne de droite
-        local s = SL.sum
-        SetFontSafe(SL.total, math.abs(s) >= 1000000 and 21 or 28, "")
+    function SL.Total()
+        local s = SL.shown or 0
+        SetFontSafe(SL.total, math.abs(SL.sum) >= 1000000 and 21 or 28, "")
         SL.total:SetText(SL.n == 0 and "À toi !" or (s > 0 and "+" or "") .. Money(s))
-        if s < 0 then SL.total:SetTextColor(1, 0.48, 0.48, 1); PaintTex(SL.totG, 1, 0.2, 0.2, 0.28)
-        else SL.total:SetTextColor(1, 0.84, 0.42, 1); PaintTex(SL.totG, 1, 0.55, 0.16, 0.34) end
+        if SL.sum < 0 then SL.total:SetTextColor(1, 0.56, 0.64, 1); PaintTex(SL.totG, 1, 0.18, 0.33, 0.34)
+        else SL.total:SetTextColor(0.49, 0.95, 1, 1); PaintTex(SL.totG, 0.16, 0.84, 1, 0.34) end
+    end
+    function SL.Side(list)   -- remplit la colonne de droite
+        if not SL.roll then SL.shown = SL.sum end
+        SL.Total()
         SL.count:SetText(SL.n == 0 and "gain de la session" or string.format("%d dez, %d gagnant%s", SL.n, SL.wins, SL.wins > 1 and "s" or ""))
+        SL.bestT:SetText((SL.best or 0) > 0 and "|cffffe27a+" .. Money(SL.best) .. "|r" or "|cff9a93b0aucun|r")
         local e = list[1]
         if SL.state ~= "idle" then SL.Pay(SL.e, SL.paid)
         elseif SL.hold and SL.e then SL.Pay(SL.e, SL.paid, SL.won)
@@ -4486,9 +4666,36 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         end
         SL.more:SetText(#list <= 1 and "" or #list > 5 and "+ " .. #list - 5 or ""); SL.nx0:SetShown(#list <= 1)
     end
+    function SL.Sync(id)   -- la ligne de la compo qui passe s'allume dans « Ce que tu peux gagner »
+        for _, r in ipairs(SL.pr) do
+            if r.id then
+                local on = r.id == id
+                if on ~= r.on then
+                    r.on = on
+                    r:SetBackdropColor(unpack(on and { 0.29, 0.22, 0.10, 1 } or r.bg)); r:SetBackdropBorderColor(unpack(on and { 1, 0.89, 0.48, 1 } or r.bo))
+                end
+            end
+        end
+    end
+    function SL.Roll(dt)   -- les chiffres du gain défilent jusqu'au nouveau total, puis la ligne gagnante clignote
+        if SL.roll then
+            SL.roll = SL.roll + dt / 0.6
+            local u = math.min(1, SL.roll)
+            SL.shown = SL.from + (SL.sum - SL.from) * (1 - (1 - u) ^ 3)
+            if u >= 1 or DB.animations == false then SL.shown, SL.roll = SL.sum, nil end
+            SL.Total()
+        end
+        local r = SL.hot
+        if r then
+            local a = SL.hold and SL.hold > 1.4 and DB.animations ~= false and 0.25 + 0.35 * math.abs(math.sin(SL.hold * 7)) or 0
+            PaintTex(r.glow, 1, 0.85, 0.40, a)
+            if a == 0 then SL.hot = nil end
+        end
+    end
     function SL.Tick(dt)
-        if GetTime() - (SL.sv or 0) > 0.5 then SL.sv = GetTime(); SL.Salv(); if SL.bon ~= SV.on then SL.Refresh() end end
+        if GetTime() - (SL.sv or 0) > 0.5 then SL.sv = GetTime(); SL.Salv(); if SL.bon ~= (SV.on or false) then SL.Refresh() end end
         dt = math.min(dt, 0.1)
+        SL.Roll(dt)
         SL.Cast()
         SL.Bulbs()
         SL.StepCoins(dt)
@@ -4497,44 +4704,47 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         if SL.state == "idle" then
             if SL.hold then
                 SL.hold = SL.hold - dt
-                if SL.hold <= 0 then SL.hold = nil; SL.Side(SL.list or {}) end
+                if SL.hold <= 0 then SL.hold = nil; SL.Side(SL.list or {}); if SL.list and SL.list[1] then SL.SetItem(SL.list[1]) end end
             end
             if SL.since and SL.since < 1.6 then
                 SL.since = SL.since + dt
-                for _, r in ipairs(SL.reels) do SL.Draw(r) end
+                if SL.g == 3 then for _, r in ipairs(SL.reels) do SL.Draw(r) end elseif SL.g == 2 then SL.DrawStrip() end
             end
             return
         end
         if SL.state == "wait" and (now - SL.t0 > 15 or now - SL.t0 > 2 and not BL.cur and not (UnitCastingInfo and UnitCastingInfo("player"))) then SL.Fail(); return end
-        if SL.state == "wait" and SL.guess then
-            local k = SL.k or 0
-            for i = 1, 2 do
-                local r = SL.reels[i]
-                if r.mode == "run" and k >= (i == 1 and 0.2 or 0.45) then r.final, r.far = SL.guess[i], 4; SL.Aim(r) end
+        local show = SL.state == "show"
+        local function Tock(gap) if now - (SL.tk or 0) > gap then SL.tk = now; SL.Play("tick") end end
+        if SL.g == 1 then
+            if now >= (SL.nextL or 0) then
+                local n = math.max(1, SL.nT or 1)
+                SL.nextL = now + (show and 0.06 or 0.13)
+                SL.Light(n == 1 and ((SL.cur or 0) == 1 and 0 or 1) or (SL.cur or 0) % n + 1)   -- une seule compo : la case clignote
+                Tock(0.05)
+                local t = SL.tl[SL.cur]
+                if show and (t and t.id == SL.out.k or now - SL.t1 > 0.25) then SL.Play("stop3"); SL.Finish() end
             end
+            return
+        end
+        if SL.g == 2 then
+            local sp, was = SL.sp, math.floor(SL.sp.p + 0.5)
+            if sp.mode == "run" then sp.p = sp.p + 9 * dt
+            elseif sp.mode == "stop" and SL.Brake(sp, dt) then SL.DrawStrip(); SL.Play("stop3"); SL.Finish(); return end
+            if math.floor(sp.p + 0.5) ~= was then Tock(0.055); SL.Sync(sp.seq[math.floor(sp.p + 0.5)]) end
+            SL.DrawStrip()
+            return
         end
         local moving = false
         for i, r in ipairs(SL.reels) do
             local was = math.floor(r.p + 0.5)
-            if r.mode == "run" then
-                r.p = r.p + SL.V * dt; moving = true
-                if SL.state == "show" and now - SL.t1 >= r.go then SL.Aim(r) end
+            if r.mode == "run" then r.p = r.p + SL.V * dt; moving = true
             elseif r.mode == "stop" then
-                r.el = r.el + dt
-                local u = math.min(1, r.el / r.time)
-                r.p = r.p0 + (r.target - r.p0) * (1 - (1 - u) ^ 3)
-                if u >= 0.97 then
-                    r.p, r.mode = r.target, nil
-                    SL.Glow(r, false)
-                    local three = SL.three
-                    SL.Play((three or SL.state == "show" and r.hit and SL.reels[1].hit) and "stop" .. i or "stop")
-                    if i == 2 and three and SL.reels[3].mode then SL.Glow(SL.reels[3], true); SL.Play("rise") end
-                else moving = true end
+                if SL.Brake(r, dt) then SL.Play("stop" .. i) else moving = true end
             end
-            if math.floor(r.p + 0.5) ~= was and now - (SL.tk or 0) > 0.055 then SL.tk = now; SL.Play("tick") end
+            if math.floor(r.p + 0.5) ~= was then Tock(0.055); if i == 1 then SL.Sync(r.seq[math.floor(r.p + 0.5)]) end end
             SL.Draw(r)
         end
-        if not moving and SL.state == "show" then SL.Finish() end
+        if not moving and show then SL.Finish() end
     end
 
     -- Le bouton « Lancer » sert de barre de sort : il se remplit pendant le désenchantement
@@ -4599,6 +4809,9 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         SL.Cast()
         local e = SL.state ~= "idle" and SL.e or nxt
         SL.ign:SetShown(SL.state == "idle" and e and true or false)
+        SL.Game()
+        if SL.state == "idle" and not SL.hold then SL.SetItem(nxt) end
+        for _, k in ipairs(SL.pk) do k:SetAlpha(SL.state == "idle" and 1 or 0.45) end
         if e then
             local paid = SL.paid
             if SL.state == "idle" then local o = BL.Open(e.id, e.link); paid = o and o.price end
@@ -4615,53 +4828,141 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             or string.format("%d objet%s rentable%s à dez", #list, #list > 1 and "s" or "", #list > 1 and "s" or ""))
     end
     function SL.Tile(parent, x, y)   -- case carrée : icône dans un cadre de couleur
-        local t = CreateFrame("Frame", nil, parent); t:SetSize(38, 38); t:SetPoint("TOPLEFT", x, -y); t:EnableMouse(true)
+        local t = CreateFrame("Frame", nil, parent); t:SetSize(34, 34); t:SetPoint("TOPLEFT", x, -y); t:EnableMouse(true)
         t.edge = t:CreateTexture(nil, "BACKGROUND"); t.edge:SetAllPoints(); t.edge:SetColorTexture(0.29, 0.31, 0.34, 1)
         t.icon = t:CreateTexture(nil, "ARTWORK"); t.icon:SetPoint("TOPLEFT", 2, -2); t.icon:SetPoint("BOTTOMRIGHT", -2, 2); t.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
         t:SetScript("OnLeave", function() EtchebestCookMasterTip:Hide() end)
         t:Hide()
         return t
     end
+    function SL.BuildGames(f, bf)   -- jeux 1 et 2 dans la machine, et mini cases à gauche pour choisir
+        local lv = bf:GetFrameLevel() + 1
+        local tf = CreateFrame("Frame", nil, SL.cab); tf:SetPoint("TOPLEFT", 26, -26); tf:SetPoint("BOTTOMRIGHT", -26, 26); tf:SetFrameLevel(lv); SL.tf = tf
+        local bg = tf:CreateTexture(nil, "BACKGROUND"); bg:SetAllPoints(); bg:SetColorTexture(0.055, 0.06, 0.07, 1)
+        for i = 1, 3 do
+            local t = CreateFrame("Frame", nil, tf, "BackdropTemplate"); t:SetSize(164, 182); t:SetFrameLevel(lv + 1); t:SetPoint("CENTER")
+            Skin(t, { 0.14, 0.155, 0.175, 1 }, { 0.25, 0.27, 0.31, 1 })
+            t.glow = t:CreateTexture(nil, "ARTWORK"); t.glow:SetTexture(MEDIA .. "sl_halo.tga"); t.glow:SetPoint("TOPLEFT", 3, -3); t.glow:SetPoint("BOTTOMRIGHT", -3, 3); t.glow:SetAlpha(0)
+            t.icon = t:CreateTexture(nil, "ARTWORK", nil, 2); t.icon:SetSize(72, 72); t.icon:SetPoint("CENTER", 0, 26); t.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+            t.name = Label(t, 13, C.text, "CENTER"); t.name:SetPoint("TOP", 0, -118); t.name:SetWidth(150); t.name:SetHeight(32)
+            t.sub = Label(t, 13, { 0.84, 0.85, 0.88, 1 }, "CENTER"); t.sub:SetPoint("BOTTOM", 0, 12)
+            t.pct = 100
+            SL.tl[i] = t
+        end
+        local sp = SL.sp
+        local w = CreateFrame("Frame", nil, SL.cab); w:SetPoint("TOPLEFT", 26, -26); w:SetPoint("BOTTOMRIGHT", -26, 26); w:SetFrameLevel(lv); sp.f = w
+        if w.SetClipsChildren then w:SetClipsChildren(true) end
+        local b2 = w:CreateTexture(nil, "BACKGROUND"); b2:SetAllPoints(); b2:SetColorTexture(0.055, 0.06, 0.07, 1)
+        for k = 1, 7 do sp.t[k] = w:CreateTexture(nil, "ARTWORK"); sp.t[k]:SetSize(68, 68); sp.t[k]:SetTexCoord(0.08, 0.92, 0.08, 0.92) end
+        for i = 0, 17 do   -- les bords se fondent dans le noir
+            for k = 1, 2 do
+                local t = w:CreateTexture(nil, "OVERLAY"); t:SetColorTexture(0.055, 0.06, 0.07, 1); t:SetWidth(8); t:SetAlpha(1 - i / 18)
+                t:SetPoint(k == 1 and "TOPLEFT" or "TOPRIGHT", k == 1 and i * 8 or -i * 8, 0); t:SetPoint(k == 1 and "BOTTOMLEFT" or "BOTTOMRIGHT", k == 1 and i * 8 or -i * 8, 0)
+            end
+        end
+        sp.mk = {}
+        for k, a in ipairs({ { "TOP", 0, 116, 3 }, { "BOTTOM", 0, 116, 3 }, { "CENTER", -58, 3, 198 }, { "CENTER", 58, 3, 198 } }) do
+            local t = w:CreateTexture(nil, "OVERLAY", nil, 2); t:SetSize(a[3], a[4]); t:SetPoint(a[1], a[2], 0); sp.mk[k] = t
+        end
+        -- mini cases
+        local pk = CreateFrame("Frame", nil, f); pk:SetSize(55, 202); pk:SetPoint("LEFT", 0, 13)
+        for i = 1, 3 do
+            local b = FlatButton(pk, 55, 55, ""); SL.Pink(b); b:SetPoint("TOPLEFT", 0, -(i - 1) * 63); SL.pk[i] = b
+            local function Box(x, y, bw, h, r, g, bl, a, tex, sub)
+                local t = b:CreateTexture(nil, "ARTWORK", nil, sub or 0)
+                t:SetSize(bw, h); t:SetPoint("CENTER", x, y)
+                if tex then t:SetTexture(MEDIA .. tex); PaintTex(t, r, g, bl, a or 1) else t:SetColorTexture(r, g, bl, a or 1) end
+            end
+            if i == 1 then
+                Box(-14, 0, 11, 19, 0.36, 0.38, 0.42); Box(14, 0, 11, 19, 0.36, 0.38, 0.42)
+                Box(0, 0, 34, 40, 1, 0.7, 0.3, 0.7, "sl_halo.tga"); Box(0, 0, 13, 23, 1, 0.84, 0.42, 1, nil, 1)
+            elseif i == 2 then
+                Box(-18, 0, 9, 9, 0.36, 0.38, 0.42, 1, "circle.tga"); Box(18, 0, 9, 9, 0.36, 0.38, 0.42, 1, "circle.tga"); Box(0, 0, 13, 13, 0.66, 0.52, 1, 1, "circle.tga")
+                Box(0, 11, 23, 2, 1, 0.31, 0.69); Box(0, -11, 23, 2, 1, 0.31, 0.69); Box(-11, 0, 2, 23, 1, 0.31, 0.69); Box(11, 0, 2, 23, 1, 0.31, 0.69)
+            else
+                for k = -1, 1 do
+                    Box(k * 14, 0, 11, 34, 0.13, 0.14, 0.16)
+                    Box(k * 14, 0, 9, 9, 0.56, 0.82, 1, 1, "circle.tga", 1); Box(k * 14, 12, 5, 5, 0.42, 0.44, 0.47, 1, "circle.tga", 1); Box(k * 14, -12, 5, 5, 0.42, 0.44, 0.47, 1, "circle.tga", 1)
+                end
+                Box(0, 7, 43, 1, 1, 0.31, 0.69, 1, nil, 2); Box(0, -7, 43, 1, 1, 0.31, 0.69, 1, nil, 2)
+            end
+            b:SetScript("OnClick", function()
+                if SL.state ~= "idle" or DB.slotGame == i then return end   -- pas de changement en plein tirage
+                DB.slotGame = i
+                SL.fx, SL.hold, SL.since = nil, nil, nil
+                for _, r in ipairs(SL.reels) do r.mark = nil; SL.Draw(r) end
+                SL.sp.mark = nil; SL.DrawStrip()
+                SL.lit = true
+                SL.Refresh()
+            end)
+            b:HookScript("OnEnter", function(self)
+                local T = EtchebestCookMasterTip
+                T:SetOwner(self, "ANCHOR_RIGHT"); T:AddLine(SL.GAMES[i][1], 1, 1, 1); T:AddLine(SL.GAMES[i][2], 0.8, 0.8, 0.8, true)
+                if SL.state ~= "idle" then T:AddLine("Attends la fin du tirage pour changer.", 1, 0.7, 0.36, true) end
+                T:Show()
+            end)
+            b:HookScript("OnLeave", function() EtchebestCookMasterTip:Hide() end)
+        end
+        SL.pkT = Label(pk, 11, { 1, 0.84, 0.54, 1 }, "CENTER"); SL.pkT:SetPoint("TOP", 0, -189)
+    end
+    function SL.Wall(f)   -- mur de briques sombre derrière les néons
+        local w = CreateFrame("Frame", nil, f); w:SetPoint("TOPLEFT", -11, 11); w:SetPoint("BOTTOMRIGHT", 11, -11); w:SetFrameLevel(f:GetFrameLevel())
+        if w.SetClipsChildren then w:SetClipsChildren(true) end
+        local b = w:CreateTexture(nil, "BACKGROUND"); b:SetAllPoints(); b:SetColorTexture(0.095, 0.075, 0.14, 1)
+        for i = 0, 44 do
+            local t = w:CreateTexture(nil, "BORDER"); t:SetColorTexture(0.04, 0.03, 0.065, 1); t:SetHeight(1); t:SetPoint("TOPLEFT", 0, -21 * (i + 1)); t:SetPoint("TOPRIGHT", 0, -21 * (i + 1))
+        end
+        for i = 1, 28 do   -- joints décalés d'une rangée sur deux
+            for k = 0, 1 do
+                for j = k, 43, 4 do
+                    local t = w:CreateTexture(nil, "BORDER"); t:SetColorTexture(0.04, 0.03, 0.065, 1); t:SetSize(1, 21); t:SetPoint("TOPLEFT", i * 55 - k * 27, -21 * j)
+                end
+            end
+        end
+    end
     function SL.BuildSide(f)   -- colonne de droite : écran du gain, table des gains, derniers tirages, à suivre, Récupérateur
-        local side = CreateFrame("Frame", nil, f); side:SetPoint("TOPRIGHT"); side:SetPoint("BOTTOMRIGHT"); side:SetWidth(233); SL.host = side
-        local GOLD = { 1, 0.84, 0.54, 1 }
+        local host = CreateFrame("Frame", nil, f); host:SetPoint("TOPRIGHT"); host:SetPoint("BOTTOMRIGHT"); host:SetWidth(275); SL.host = host
+        local hb = host:CreateTexture(nil, "BACKGROUND"); hb:SetAllPoints(); hb:SetColorTexture(0.05, 0.04, 0.086, 0.94)
+        SL.sideT = SL.Tube(host)
+        local side = CreateFrame("Frame", nil, host); side:SetPoint("TOPLEFT", 21, -18); side:SetPoint("BOTTOMRIGHT", -21, 18)
+        local GOLD = { 0.49, 0.95, 1, 1 }
         local function Block(y, h, title)
             local b = CreateFrame("Frame", nil, side); b:SetPoint("TOPLEFT", 0, -y); b:SetSize(233, h)
             b.title = Label(b, 11, GOLD, "LEFT"); b.title:SetPoint("TOPLEFT"); b.title:SetText(title)
             return b
         end
-        -- écran du gain, entouré d'ampoules comme la machine
-        local mar = CreateFrame("Frame", nil, side, "BackdropTemplate"); mar:SetSize(233, 97); mar:SetPoint("TOPLEFT"); SL.mar = mar
-        Skin(mar, { 0.27, 0.06, 0.10, 1 }, { 0.54, 0.23, 0.21, 1 })
-        local scr = mar:CreateTexture(nil, "ARTWORK"); scr:SetColorTexture(0.045, 0.05, 0.062, 1); scr:SetPoint("TOPLEFT", 15, -15); scr:SetPoint("BOTTOMRIGHT", -15, 15)
-        SL.totG = mar:CreateTexture(nil, "ARTWORK", nil, 1); SL.totG:SetTexture(MEDIA .. "sl_halo.tga"); SL.totG:SetPoint("TOPLEFT", 15, -15); SL.totG:SetPoint("BOTTOMRIGHT", -15, 15)
+        -- enseigne et écran du gain
+        local sg = host:CreateTexture(nil, "ARTWORK"); sg:SetTexture(MEDIA .. "sl_halo.tga"); sg:SetPoint("TOP", 0, -4); sg:SetSize(240, 56); PaintTex(sg, 1, 0.31, 0.69, 0.6)
+        local st = Label(side, 21, { 1, 0.86, 0.95, 1 }, "CENTER"); st:SetPoint("TOP", 0, -2); st:SetText("T E S   G A I N S")
+        local mar = CreateFrame("Frame", nil, side, "BackdropTemplate"); mar:SetSize(233, 66); mar:SetPoint("TOPLEFT", 0, -30)
+        Skin(mar, { 0.027, 0.02, 0.047, 1 }, { 0.16, 0.84, 1, 1 })
+        SL.totG = mar:CreateTexture(nil, "ARTWORK"); SL.totG:SetTexture(MEDIA .. "sl_halo.tga"); SL.totG:SetPoint("TOPLEFT", 3, -3); SL.totG:SetPoint("BOTTOMRIGHT", -3, 3)
         SL.total = Label(mar, 28, GOLD, "CENTER"); SL.total:SetPoint("CENTER", 0, 9)
         SL.count = Label(mar, 11, C.chalk, "CENTER"); SL.count:SetPoint("CENTER", 0, -18)
-        local function Bulb(x, y)
-            local t = mar:CreateTexture(nil, "OVERLAY"); t:SetTexture(MEDIA .. "sl_bulb.tga"); t:SetSize(19, 19); t:SetPoint("CENTER", mar, "TOPLEFT", x, -y)
-            SL.sb[#SL.sb + 1] = t
+        local bl = Label(side, 11, C.chalk, "LEFT"); bl:SetPoint("TOPLEFT", 2, -102); bl:SetText("Meilleur coup")
+        SL.bestT = Label(side, 11, C.text, "RIGHT"); SL.bestT:SetPoint("TOPRIGHT", -2, -102)
+        for i = 1, 48 do
+            local t = host:CreateTexture(nil, "OVERLAY"); t:SetTexture(MEDIA .. "sl_bulb.tga"); t:SetSize(17, 17); t:SetPoint("CENTER", host, "TOPLEFT", 9, -9)
+            SL.sb[i] = t
         end
-        for i = 0, 10 do Bulb(8 + 21.7 * i, 8) end
-        for i = 1, 3 do Bulb(225, 8 + 20.25 * i) end
-        for i = 10, 0, -1 do Bulb(8 + 21.7 * i, 89) end
-        for i = 3, 1, -1 do Bulb(8, 8 + 20.25 * i) end
         -- table des gains
-        local pay = Block(115, 150, ""); SL.pay, SL.payH, SL.pr = pay, pay.title, {}
+        local pay = Block(126, 132, ""); SL.pay, SL.payH, SL.pr = pay, pay.title, {}
         for i = 1, 3 do
-            local r = CreateFrame("Frame", nil, pay, "BackdropTemplate"); r:SetSize(233, 40); r:SetPoint("TOPLEFT", 0, -20 - (i - 1) * 44)
-            Skin(r, { 0.15, 0.17, 0.19, 1 }, { 0.25, 0.27, 0.31, 1 })
-            r.edge = r:CreateTexture(nil, "ARTWORK"); r.edge:SetColorTexture(0.29, 0.31, 0.34, 1); r.edge:SetSize(30, 30); r.edge:SetPoint("LEFT", 5, 0)
-            r.icon = r:CreateTexture(nil, "ARTWORK", nil, 1); r.icon:SetSize(28, 28); r.icon:SetPoint("CENTER", r.edge); r.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+            local r = CreateFrame("Frame", nil, pay, "BackdropTemplate"); r:SetSize(233, 36); r:SetPoint("TOPLEFT", 0, -16 - (i - 1) * 39)
+            Skin(r, { 0.10, 0.085, 0.145, 1 }, { 0.29, 0.23, 0.42, 1 })
+            r.glow = r:CreateTexture(nil, "BACKGROUND", nil, 3); r.glow:SetTexture(MEDIA .. "sl_halo.tga"); r.glow:SetPoint("TOPLEFT", 3, -3); r.glow:SetPoint("BOTTOMRIGHT", -3, 3); r.glow:SetAlpha(0)
+            r.edge = r:CreateTexture(nil, "ARTWORK"); r.edge:SetColorTexture(0.29, 0.31, 0.34, 1); r.edge:SetSize(28, 28); r.edge:SetPoint("LEFT", 5, 0)
+            r.icon = r:CreateTexture(nil, "ARTWORK", nil, 1); r.icon:SetSize(26, 26); r.icon:SetPoint("CENTER", r.edge); r.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
             r.val = Label(r, 12, C.text, "RIGHT"); r.val:SetPoint("RIGHT", -8, 0)
-            r.name = Label(r, 12, C.text, "LEFT"); r.name:SetWordWrap(false); r.name:SetPoint("TOPLEFT", 42, -7); r.name:SetPoint("RIGHT", r.val, "LEFT", -5, 0)
-            r.sub = Label(r, 10, { 0.80, 0.82, 0.86, 1 }, "LEFT"); r.sub:SetPoint("TOPLEFT", 42, -23)
+            r.name = Label(r, 12, C.text, "LEFT"); r.name:SetWordWrap(false); r.name:SetPoint("TOPLEFT", 40, -5); r.name:SetPoint("RIGHT", r.val, "LEFT", -5, 0)
+            r.sub = Label(r, 10, { 0.80, 0.82, 0.86, 1 }, "LEFT"); r.sub:SetPoint("TOPLEFT", 40, -21)
             SL.pr[i] = r
         end
         -- derniers tirages et objets suivants
-        SL.hsF, SL.nxF, SL.hs, SL.nx = Block(284, 76, "DERNIERS TIRAGES"), Block(374, 58, "À SUIVRE"), {}, {}
+        SL.hsF, SL.nxF, SL.hs, SL.nx = Block(264, 68, "DERNIERS TIRAGES"), Block(338, 52, "À SUIVRE"), {}, {}
         for i = 1, 5 do
-            local t = SL.Tile(SL.hsF, (i - 1) * 48.75, 20)
-            t.val = Label(t, 11, C.text, "CENTER"); t.val:SetPoint("TOP", t, "BOTTOM", 0, -4)
+            local t = SL.Tile(SL.hsF, (i - 1) * 49.75, 16)
+            t.val = Label(t, 11, C.text, "CENTER"); t.val:SetPoint("TOP", t, "BOTTOM", 0, -3)
             t:SetScript("OnEnter", function(self)
                 local h, T = self.h, EtchebestCookMasterTip
                 if not h then return end
@@ -4672,19 +4973,19 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             SL.hs[i] = t
         end
         for i = 1, 4 do
-            SL.nx[i] = SL.Tile(SL.nxF, (i - 1) * 48.75, 20)
+            SL.nx[i] = SL.Tile(SL.nxF, (i - 1) * 49.75, 16)
             SL.nx[i]:SetScript("OnEnter", RowTip)
         end
-        SL.hs0 = Label(SL.hsF, 11, C.muted, "LEFT"); SL.hs0:SetPoint("TOPLEFT", 0, -23); SL.hs0:SetText("Aucun pour l'instant")
-        SL.nx0 = Label(SL.nxF, 11, C.muted, "LEFT"); SL.nx0:SetPoint("TOPLEFT", 0, -23); SL.nx0:SetText("Aucun autre objet")
-        SL.more = Label(SL.nxF, 12, C.chalk, "CENTER"); SL.more:SetPoint("CENTER", SL.nxF, "TOPLEFT", 214, -39)
+        SL.hs0 = Label(SL.hsF, 11, C.muted, "LEFT"); SL.hs0:SetPoint("TOPLEFT", 0, -20); SL.hs0:SetText("Aucun pour l'instant")
+        SL.nx0 = Label(SL.nxF, 11, C.muted, "LEFT"); SL.nx0:SetPoint("TOPLEFT", 0, -20); SL.nx0:SetText("Aucun autre objet")
+        SL.more = Label(SL.nxF, 12, C.chalk, "CENTER"); SL.more:SetPoint("CENTER", SL.nxF, "TOPLEFT", 214, -33)
         -- Récupérateur arcanique : une barre en bas
         local rb = CreateFrame("Frame", nil, side, "BackdropTemplate"); rb:SetSize(233, 29); rb:SetPoint("BOTTOMLEFT"); rb:EnableMouse(true); rb:Hide(); SL.rb = rb
-        Skin(rb, { 0.09, 0.11, 0.17, 1 }, { 0.25, 0.27, 0.31, 1 })
+        Skin(rb, { 0.09, 0.11, 0.17, 1 }, { 0.29, 0.23, 0.42, 1 })
         SL.rf = rb:CreateTexture(nil, "ARTWORK"); SL.rf:SetTexture(FLAT); SL.rf:SetPoint("LEFT", 3, 0); SL.rf:SetSize(1, 23)
         SL.rt = Label(rb, 12, C.text, "LEFT"); SL.rt:SetPoint("LEFT", 10, 0); SL.rt:SetWordWrap(false)
         SL.rv = Label(rb, 12, C.text, "RIGHT"); SL.rv:SetPoint("RIGHT", -10, 0)
-        local put = FlatButton(rb, 55, 21, "Poser", "InsecureActionButtonTemplate"); put:SetPoint("RIGHT", -4, 0); put:Hide(); SL.put = put
+        local put = FlatButton(rb, 55, 21, "Poser", "InsecureActionButtonTemplate"); SL.Pink(put); put:SetPoint("RIGHT", -4, 0); put:Hide(); SL.put = put
         put:RegisterForClicks("LeftButtonUp"); put:SetAttribute("useOnKeyDown", false)
         put:SetAttribute("type", "item"); put:SetAttribute("item", "item:" .. SV.ITEM); put:SetActive(true)
         rb:SetScript("OnEnter", function(self)
@@ -4714,7 +5015,8 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         local f = CreateFrame("Frame", nil, dv)
         f:SetPoint("TOPLEFT", 13, -78); f:SetPoint("BOTTOMRIGHT", -26, 38); f:Hide()
         SL.f = f
-        local left = CreateFrame("Frame", nil, f); left:SetPoint("TOPLEFT"); left:SetPoint("BOTTOMRIGHT", -254, 0); SL.left = left
+        local left = CreateFrame("Frame", nil, f); left:SetPoint("TOPLEFT", 68, 0); left:SetPoint("BOTTOMRIGHT", -299, 0); SL.left = left
+        SL.Wall(f)
         SL.small = Label(f, 12, C.muted, "CENTER"); SL.small:SetPoint("CENTER", left, "CENTER"); SL.small:SetText("Agrandis un peu la fenêtre pour voir la machine."); SL.small:Hide()
         local m = CreateFrame("Frame", nil, left); m:SetSize(560, 428); m:SetPoint("CENTER"); SL.m = m
         SL.item = Label(m, 13, C.text, "CENTER"); SL.item:SetPoint("TOP", 0, -2); SL.item:SetWidth(550); SL.item:SetWordWrap(false)
@@ -4738,10 +5040,10 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         SL.halo = m:CreateTexture(nil, "BACKGROUND", nil, -3); SL.halo:SetTexture(MEDIA .. "sl_halo.tga"); SL.halo:SetPoint("CENTER", 0, 26); SL.halo:SetSize(760, 440); SL.halo:SetTexCoord(0.02, 0.98, 0.02, 0.98); SL.halo:SetAlpha(0)
         local ng = m:CreateTexture(nil, "BACKGROUND", nil, -2); ng:SetTexture(MEDIA .. "sl_halo.tga"); ng:SetPoint("TOP", 0, -6); ng:SetSize(380, 80)
         PaintTex(ng, 1, 0.45, 0.14, 0.7)
-        local neon = Label(m, 28, { 1, 0.91, 0.80, 1 }, "CENTER"); SL.neon, SL.neonG, SL.bon = neon, ng, false; neon:SetPoint("TOP", 0, -26); neon:SetText("C A S I N O")
+        local neon = Label(m, 28, { 1, 0.91, 0.80, 1 }, "CENTER"); SL.neon, SL.neonG, SL.bon = neon, ng, nil; neon:SetPoint("TOP", 0, -26); neon:SetText("C A S I N O")
         -- machine
         local cab = CreateFrame("Frame", nil, m, "BackdropTemplate"); cab:SetSize(560, 250); cab:SetPoint("TOP", 0, -66); SL.cab = cab
-        Skin(cab, { 0.27, 0.06, 0.10, 1 }, C.accent, "s")
+        Skin(cab, { 0.05, 0.04, 0.086, 1 }, { 0.16, 0.84, 1, 1 }, "s"); SL.cabT = SL.Tube(cab)
         local rf = CreateFrame("Frame", nil, cab); rf:SetPoint("TOPLEFT", 3, -3); rf:SetPoint("BOTTOMRIGHT", -3, 3); if rf.SetClipsChildren then rf:SetClipsChildren(true) end
         SL.ray = rf:CreateTexture(nil, "BACKGROUND", nil, 3); SL.ray:SetTexture(MEDIA .. "sl_ray.tga"); SL.ray:SetSize(760, 760); SL.ray:SetPoint("CENTER"); SL.ray:Hide()
         local bf = CreateFrame("Frame", nil, cab); bf:SetAllPoints(); bf:SetFrameLevel(rf:GetFrameLevel() + 1)
@@ -4754,17 +5056,13 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         for i = 12, 0, -1 do Bulb(13 + 534 * i / 12, 237) end
         for i = 5, 1, -1 do Bulb(13, 13 + 224 * i / 6) end
         for i = 1, 3 do
-            local r = { seq = {}, p = i * 5, t = {}, hot = {} }
+            local r = { seq = {}, p = i * 5, t = {} }
             local w = CreateFrame("Frame", nil, cab); w:SetSize(164, 198); w:SetPoint("TOPLEFT", 26 + (i - 1) * 172, -26); w:SetFrameLevel(bf:GetFrameLevel() + 1)
             if w.SetClipsChildren then w:SetClipsChildren(true) end
             r.f = w
             local bg = w:CreateTexture(nil, "BACKGROUND"); bg:SetAllPoints(); bg:SetColorTexture(0.125, 0.137, 0.155, 1)
             for k = 1, 4 do r.t[k] = w:CreateTexture(nil, "ARTWORK"); r.t[k]:SetSize(55, 55); r.t[k]:SetTexCoord(0.08, 0.92, 0.08, 0.92) end
             local sh = w:CreateTexture(nil, "OVERLAY"); sh:SetTexture(MEDIA .. "sl_shade.tga"); sh:SetAllPoints()
-            for k, a in ipairs({ { "TOPLEFT", "TOPRIGHT" }, { "BOTTOMLEFT", "BOTTOMRIGHT" }, { "TOPLEFT", "BOTTOMLEFT" }, { "TOPRIGHT", "BOTTOMRIGHT" } }) do
-                local t = w:CreateTexture(nil, "OVERLAY", nil, 2); t:SetColorTexture(1, 0.81, 0.29, 1); t:SetPoint(a[1]); t:SetPoint(a[2]); if k < 3 then t:SetHeight(3) else t:SetWidth(3) end
-                t:Hide(); r.hot[k] = t
-            end
             SL.reels[i] = r
         end
         local top = CreateFrame("Frame", nil, m); top:SetAllPoints(); top:SetFrameLevel(bf:GetFrameLevel() + 6); SL.top = top
@@ -4780,14 +5078,14 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         SL.r3 = Label(m, 11, C.muted, "CENTER"); SL.r3:SetPoint("TOP", 0, -362); SL.r3:SetWidth(550); SL.r3:SetWordWrap(false)
         local go = FlatButton(m, 560, 42, "", "InsecureActionButtonTemplate"); go:SetPoint("TOP", 0, -382); SetFontSafe(go.text, 16)
         go:RegisterForClicks("LeftButtonUp"); go:SetAttribute("useOnKeyDown", false); go:SetFrameLevel(bf:GetFrameLevel() + 3)
-        go:SetScript("PreClick", SL.Pre); go:SetScript("PostClick", SL.Post); go:SetActive(true)
+        go:SetScript("PreClick", SL.Pre); go:SetScript("PostClick", SL.Post); SL.Pink(go); go:SetActive(true)
         go:HookScript("OnEnter", function(self) if SL.state == "idle" and self.entry then RowTip(self) end end)
         go:HookScript("OnLeave", function() EtchebestCookMasterTip:Hide() end)
         go.fill = go:CreateTexture(nil, "BACKGROUND", nil, 2); go.fill:SetTexture(FLAT); go.fill:SetPoint("LEFT", 4, 0); go.fill:SetSize(1, 34); go.fill:Hide()
-        local function Paint() local c = Hooks.Fill(go); PaintTex(go.fill, c[1], c[2], c[3], 0.85) end
-        Paint(); OnAccent(Paint)
-        go.spark = go:CreateTexture(nil, "ARTWORK"); go.spark:SetTexture(MEDIA .. "sl_halo.tga"); go.spark:SetSize(26, 60); PaintTex(go.spark, 1, 0.93, 0.8, 0.9); go.spark:Hide()
+        PaintTex(go.fill, 0.87, 0.28, 0.60, 0.95)
+        go.spark = go:CreateTexture(nil, "ARTWORK"); go.spark:SetTexture(MEDIA .. "sl_halo.tga"); go.spark:SetSize(26, 60); PaintTex(go.spark, 1, 0.80, 0.93, 0.9); go.spark:Hide()
         SL.go = go
+        SL.BuildGames(f, bf)
         SL.BuildSide(f)
         -- volume : curseur à 6 positions, comme celui de l'échelle
         local sd = CreateFrame("Frame", nil, dv); sd:SetSize(190, 20); sd:SetPoint("TOPRIGHT", 0, -32); sd:Hide(); SL.sound = sd
@@ -4887,6 +5185,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         local on, miss = AS.On(), AS.Missing()
         if #on == 0 then return "Coche « Vert », « Bleu » ou « Violet » pour voir des annonces." end
         if #miss == #on then return "Les " .. AS.Names(miss) .. " n'ont pas encore été scannés : clique sur « Ajouter les " .. AS.Names(miss, ", ") .. " »." end
+        if not AS.Covers() then return "Ce scan ne contient que : " .. AS.RngText(AS.rng) .. ".\n\nClique sur « " .. (AS.Lvl() and "Scanner ces niveaux" or "Scanner tous les niveaux") .. " » pour lire les autres." end
         if AS.Lvl() then
             local other = 0
             for _, s in ipairs(AS.snap) do
@@ -4926,6 +5225,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         for _, w in ipairs(dv.logUI) do w:SetShown(log) end
         for _, w in ipairs({ dv.q2, dv.q3 }) do w:SetShown(not log) end
         dv.q4:SetShown(not log and not slot)
+        dv.autoB:SetShown(buy); dv.autoB:SetChecked(DB.deAuto)
         dv.free:SetShown(slot); dv.free:SetChecked(DB.slotFree)
         dv.scan:SetShown(not log and not slot)
         if log then
@@ -4953,8 +5253,9 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
                 if not eb:HasFocus() then eb:SetText(DB[key] and Num(DB[key]) or ""); eb:SetBackdropBorderColor(unpack(DB[key] and C.accent or C.border)) end
             end
             dv.scan.text:SetText(Scanning() and "Arrêter le scan" or not next(AS.have) and "Scanner les " .. (#AS.On() > 0 and AS.Names(AS.On(), ", ") or "objets")
+                or not AS.Covers() and (AS.Lvl() and "Scanner ces niveaux" or "Scanner tous les niveaux")
                 or #AS.Missing() > 0 and "Ajouter les " .. AS.Names(AS.Missing(), ", ")
-                or AS.todo > 0 and string.format("Vérifier la suite (%d)", AS.todo) or "Rescanner l'HV")
+                or AS.todo > 0 and string.format("Vérifier la suite (%d)", AS.todo) or AS.Lvl() and "Rescanner ces niveaux" or "Rescanner l'HV")
             dv.scan:SetAlpha(S and Hooks.AHOpen() and 1 or 0.5)
         end
         dv.ign:SetActive(ignView)
@@ -5000,8 +5301,9 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         dv.empty:SetShown(#list == 0)
         dv.lines:SetShown(#list > 0)
         if buy and not S then dv.empty:Hide() end
-        dv.empty:SetText(log and (dv.per and "Rien sur cette période." or "Aucun achat ni désenchantement enregistré pour l'instant.") or ignView and "Aucun objet ignoré." or buy and (Scanning() and "Scan de l'hôtel des ventes en cours... " .. AS.Prog()
+        AS.emptyT = (log and (dv.per and "Rien sur cette période." or "Aucun achat ni désenchantement enregistré pour l'instant.") or ignView and "Aucun objet ignoré." or buy and (Scanning() and "Scan de l'hôtel des ventes en cours... " .. AS.Prog()
             or next(AS.have) and WhyEmpty() or "Coche les qualités voulues, puis clique sur « Scanner » en haut à droite.") or "Aucun objet à désenchanter dans tes sacs avec ces filtres.")
+        dv.empty:SetText(AS.emptyT .. (buy and AS.AutoText() or ""))
         for key, h in pairs(dv.heads) do
             local on = (log and dv.logSort or not log and (DB.deSort or "gain")) == key and not ignView
             h.fs:SetTextColor(unpack(on and C.accent or C.chalk))
@@ -5020,7 +5322,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
                 t = string.format("%d annonce%s", AS.count or 0, (AS.count or 0) > 1 and "s" or "")
                 if #AS.rows > 100 then t = t .. string.format(" · 100 premières lignes sur %d", #AS.rows)
                 elseif (AS.count or 0) > #AS.rows then t = t .. string.format(" sur %d ligne%s", #AS.rows, #AS.rows > 1 and "s" or "") end
-                if AS.time then local m = math.floor((GetTime() - AS.time) / 60); t = t .. " · scan " .. (m < 1 and "à l'instant" or "il y a " .. m .. " min") end
+                if AS.time then local m = math.floor((GetTime() - AS.time) / 60); t = t .. " · scan " .. (m < 1 and "à l'instant" or "il y a " .. m .. " min") .. (AS.rng and " (" .. AS.RngText(AS.rng) .. ")" or "") end
             end
             if S then t = t .. string.format(" · %d acheté%s · dépensé %s sur %s", S.n, S.n > 1 and "s" or "", S.spent > 0 and Money(S.spent) or "0", Money(S.budget)) end
             dv.info:SetText(t)
@@ -5062,6 +5364,22 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             local col = ({ q2 = { 0.12, 1, 0 }, q3 = { 0.29, 0.64, 1 }, q4 = { 0.78, 0.49, 1 } })[c[1]]   -- couleur de la rareté
             if col then ch.tcol = { col[1], col[2], col[3], 1 }; ch.hv.aApply(ch.hv, 0) end
         end
+        local ab = Checkbox(dv, "Auto"); ab:SetPoint("LEFT", dv.q4, "RIGHT", 6, 0); ab:Hide(); dv.autoB = ab
+        ab:SetScript("OnClick", function()
+            DB.deAuto = not DB.deAuto
+            AS.autoN, AS.autoRun = 0, nil
+            if DB.deAuto and not Scanning() then AS.autoAt = math.min(AS.autoAt or 0, GetTime() + 1) end   -- premier scan tout de suite
+            RefreshDez()
+        end)
+        ab:HookScript("OnEnter", function(self)
+            local T = EtchebestCookMasterTip
+            T:SetOwner(self, "ANCHOR_BOTTOM"); T:AddLine("Scan automatique", 1, 1, 1)
+            T:AddLine("Tant que rien n'est rentable, le scan repart tout seul 15 secondes après le précédent, avec tes niveaux et tes qualités.", 0.8, 0.8, 0.8, true)
+            T:AddLine("Le son de gros gain du Casino te prévient dès qu'une annonce rentable apparaît, et le scan s'arrête. Il reprend quand la liste est vide. Rien n'est jamais acheté sans ton clic. Son volume se règle dans le Casino.", 0.8, 0.8, 0.8, true)
+            T:AddLine("Garde l'hôtel des ventes et cette page ouverts. Une recherche faite ailleurs à l'HV sera interrompue.", 1, 0.7, 0.36, true)
+            T:Show()
+        end)
+        ab:HookScript("OnLeave", function() EtchebestCookMasterTip:Hide() end)
         local fr = Checkbox(dv, "Casino libre"); fr:SetPoint("LEFT", dv.q3, "RIGHT", 6, 0); fr:Hide(); dv.free = fr
         fr:SetScript("OnClick", function()
             DB.slotFree = not DB.slotFree
@@ -5181,7 +5499,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             Log("session dez : budget " .. tostring(DB.deBudget) .. " po, prix max " .. tostring(DB.deMaxPrice) .. " po, marge " .. tostring(DB.deMargin) .. " %")
             state.deSess = { budget = math.floor((DB.deBudget or 20) * 10000 + 0.5), spent = 0, n = 0, gain = 0 }
             -- un scan de moins de 30 minutes est réutilisé
-            if next(AS.have) and AS.time and GetTime() - AS.time < 1800 then
+            if next(AS.have) and AS.Covers() and AS.time and GetTime() - AS.time < 1800 then
                 if #AS.Missing() > 0 then ScanStart(true) else Changed() end
             else ScanStart() end
             RefreshDez()
@@ -5210,11 +5528,14 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         dv.scanN = #MATS
         sc:SetScript("OnClick", function()
             dv.Commit()
+            AS.autoN = 0
             if dv.view ~= "buy" then
                 if not Scanning() then Hooks.ScanComponents(Hooks.DezTargets) end
-            elseif Scanning() then ScanStop("done")
+            elseif Scanning() then
+                if DB.deAuto then DB.deAuto = false; Chat("scan auto coupé.") end   -- « Arrêter » veut dire arrêter
+                ScanStop("done")
             elseif state.deSess then
-                if IsShiftKeyDown() or not next(AS.have) then ScanStart()
+                if IsShiftKeyDown() or not next(AS.have) or not AS.Covers() then ScanStart()
                 elseif #AS.Missing() > 0 then ScanStart(true)
                 elseif AS.todo > 0 then Verify() else ScanStart() end
             else Chat("lis l'avertissement et commence la session d'abord.") end
@@ -5225,7 +5546,8 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
                 EtchebestCookMasterTip:AddLine("Scanner l'hôtel des ventes", 1, 1, 1)
                 EtchebestCookMasterTip:AddLine("Cherche les armes et armures vendues moins cher que leur valeur au dez. Les " .. MAXKEYS .. " objets les plus prometteurs sont vérifiés d'affilée.", 0.75, 0.75, 0.75, true)
                 EtchebestCookMasterTip:AddLine("Le scan reste en mémoire : change la marge, le prix ou la qualité, la liste se trie toute seule.", 0.75, 0.75, 0.75, true)
-                if next(AS.have) then EtchebestCookMasterTip:AddLine("Maj + clic : tout rescanner.", 0.6, 0.8, 1, true) end
+                EtchebestCookMasterTip:AddLine("Avec des niveaux choisis, seuls ces niveaux sont lus : c'est plus rapide. Les rares objets sans niveau requis peuvent manquer ; vide les cases « Niveau » pour tout lire.", 0.75, 0.75, 0.75, true)
+                if next(AS.have) then EtchebestCookMasterTip:AddLine("Maj + clic : rescanner.", 0.6, 0.8, 1, true) end
                 EtchebestCookMasterTip:Show()
                 return
             end

@@ -1,4 +1,7 @@
-- Désenchantement : achat à l'HV des objets rentables à dez, avec budget de session
-- Désenchantement : bilan des achats, des compos obtenues et du bénéfice, avec prix de vente conseillé
-- Recettes : le scan met aussi à jour le prix des objets fabriqués
-- Corrections du scan et des marges
+- Nouvel onglet Casino dans Désenchantement : une machine à sous qui montre le vrai résultat de tes dez, avec sons, lumières et réglage du volume
+- Casino : gain de la session, ce que chaque objet peut donner, derniers tirages et objets à suivre ; case « Casino libre » pour tout dez
+- Récupérateur arcanique : disponibilité, mode BONUS, temps restant et nombre de dez possibles
+- Acheter : recherche par niveau d'objet, violets, prix des compos relus à chaque scan, barre de progression, annonces identiques regroupées
+- Recherche dans les recettes, et recettes de poste de travail affichées
+- Le cristal de nexus n'est plus compté dans le dez des bleus (option pour le remettre)
+- Corrections de la liste d'achat vide et de l'affichage

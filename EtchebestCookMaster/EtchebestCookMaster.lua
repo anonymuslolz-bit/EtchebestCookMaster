@@ -63,6 +63,10 @@ local DEFAULTS = {
     deMargin = 20,         -- achat pour dez : marge minimum, en %
     deMaxPrice = 5,        -- ... prix maximum par objet, en or
     deBudget = 20,         -- ... budget d'une session, en or
+    slotFree = false,      -- casino du dez : proposer aussi les objets non rentables
+    slotVol = 5,           -- casino du dez : volume des sons, de 0 (muet) à 5
+    deNexus = false,       -- ... compter la petite chance de cristal de nexus des objets bleus
+    deScanN = {},          -- ... taille du dernier scan par qualités, pour la barre de progression
     deBuys = {},           -- ... achats confirmés (servira au bilan)
     deIgnore = {},         -- objets ignorés : { [itemID] = lien }
     vendorSeen = {},       -- prix PNJ appris en visitant les marchands
@@ -104,6 +108,9 @@ local function NormalizeSource()
 end
 -- role = "sell" : prix de vente de l'objet fabriqué ; sinon prix d'achat (composants, postes)
 local function GetAHPrice(itemID, role)
+    -- compos relues à l'instant par le scan d'achat du dez : plus fraîches que la base d'Auctionator
+    local live = DB.source ~= "TSM" and Hooks.live and Hooks.live[itemID]
+    if live and GetTime() - live.t < 1800 then return live.p end
     if DB.source == "TSM" then
         if TSM_API and TSM_API.GetCustomPriceValue then
             local src = (role == "sell") and (DB.tsmSell or "DBMarket") or (DB.tsmBuy or "DBMarket")
@@ -358,6 +365,13 @@ Hooks.BuildReport = function()
         pcall(Hooks.DezScan)
         L[#L + 1] = ""
         L[#L + 1] = "--- Désenchantement (sacs, " .. #(state.deDiag or {}) .. " objets) ---"
+        local sv = Hooks.Salvager
+        local au = {}
+        sv.Auras(function(n, id) au[#au + 1] = n .. " (" .. id .. ")" end)
+        local a, x = sv.Stats(true); local b, y = sv.Stats(false)
+        L[#L + 1] = string.format("Récupérateur : %d en sac, bonus %s, recharge %d s, posé par moi %s ; verts avec : %d dez (%+d %%), sans : %d dez (%+d %%)",
+            sv.Count(), tostring(sv.on), sv.Wait(), sv.Left() and "encore " .. sv.Clock(sv.Left()) or "non", a, x, b, y)
+        L[#L + 1] = "Améliorations actives : " .. (#au > 0 and table.concat(au, ", ") or "aucune")
         for _, t in ipairs(state.deDiag or {}) do L[#L + 1] = t end
     end
     L[#L + 1] = ""
@@ -668,12 +682,52 @@ local function InstallBuyHooks()
     if AutoLootMailItem then pcall(hooksecurefunc, "AutoLootMailItem", OnMailTake) end
 end
 
+-- Recherche : minuscules, sans accents, pour que « epice » trouve « Épicé »
+Hooks.Norm = function(t)
+    if not Hooks.fold then
+        Hooks.fold = { ["\197\147"] = "oe", ["\197\146"] = "oe", ["\195\134"] = "ae", ["\195\166"] = "ae" }
+        for from, to in pairs({ ["àáâãäåÀÁÂÃÄÅ"] = "a", ["çÇ"] = "c", ["èéêëÈÉÊË"] = "e", ["ìíîïÌÍÎÏ"] = "i", ["ñÑ"] = "n", ["òóôõöÒÓÔÕÖ"] = "o", ["ùúûüÙÚÛÜ"] = "u" }) do
+            for ch in from:gmatch("[\195][\128-\191]") do Hooks.fold[ch] = to end
+        end
+    end
+    return (tostring(t or ""):gsub("\226\128\153", "'"):gsub("[\195\197][\128-\191]", Hooks.fold):lower())
+end
+-- Vrai si tous les mots tapés sont dans le nom de la recette, de l'objet fabriqué ou d'un même composant ; 2e valeur : ce composant
+Hooks.Match = function(q, name, itemID, reagents)
+    local function has(t)
+        t = Hooks.Norm(t)
+        for w in q:gmatch("%S+") do if not t:find(w, 1, true) then return false end end
+        return true
+    end
+    local function item(id)
+        local n = C_Item and C_Item.GetItemNameByID and C_Item.GetItemNameByID(id)
+        if not n then
+            state.searchWait = true
+            if C_Item and C_Item.RequestLoadItemDataByID then C_Item.RequestLoadItemDataByID(id) end
+        end
+        return n
+    end
+    if has(name) then return true end
+    local out = itemID and item(itemID)
+    if out and has(out) then return true end
+    for _, rg in ipairs(reagents or {}) do
+        local n = rg.itemID and item(rg.itemID)
+        if n and has(n) then return true, n end
+    end
+    return false
+end
+
 local function Compute()
     local list = {}
+    state.searchWait = false
     if not (C_TradeSkillUI and C_TradeSkillUI.GetAllRecipeIDs) then return list end
     local ids = C_TradeSkillUI.GetAllRecipeIDs() or {}
 
     state.profName, state.isCooking = DetectProfession(ids)
+    -- une recherche ne survit pas à un changement de métier, et passe outre les filtres : on cherche dans tout le métier
+    if state.search and state.searchProf and state.profName and state.searchProf ~= state.profName and Hooks.ClearSearch then Hooks.ClearSearch(true) end
+    local query = state.search
+    if query then state.searchProf = state.profName end
     local cooking = state.isCooking
     local useProc = cooking and DB.cordon
     state.useProc = useProc and true or false
@@ -694,11 +748,13 @@ local function Compute()
     for _, id in ipairs(ids) do
         local info = C_TradeSkillUI.GetRecipeInfo(id)
         local stRecipe = info and info.name and stations[info.name:lower()]
-        if info and (info.learned or DB.showUnlearned) and not (stRecipe and not stRecipe.off) then
+        if info and (info.learned or DB.showUnlearned) then
+            -- un poste de travail compté dans le coût des autres recettes reste affiché, quels que soient les filtres
+            local isStation = stRecipe and not stRecipe.off or false
             local sch = C_TradeSkillUI.GetRecipeSchematic(id, false)
             local hasOut = sch and sch.outputItemID
             local sold = hasOut and GetSoldPerDay(sch.outputItemID) or nil
-            local filtered = hasOut and DB.minSold > 0 and TSM_API and (not sold or sold < DB.minSold)
+            local filtered = not query and not isStation and hasOut and DB.minSold > 0 and TSM_API and (not sold or sold < DB.minSold)
             if filtered then
                 hidden = hidden + 1
             elseif hasOut then
@@ -727,7 +783,7 @@ local function Compute()
                     icon = info.icon,
                     diff = info.relativeDifficulty,
                     stations = used, missing = missing, sold = sold, learned = info.learned,
-                    itemID = sch.outputItemID, recipeID = id,
+                    itemID = sch.outputItemID, recipeID = id, isStation = isStation,
                     reagents = reagents,
                     baseQty = baseQty, reagentCost = reagentCost, stationCost = stationCost,
                     cost = reagentCost * N + stationCost,
@@ -753,12 +809,14 @@ local function Compute()
                     if (DB.minProfit or 0) > 0 and pf < DB.minProfit * 10000 then keep = false end
                     if (DB.minRoi or 0) > 0 and (e.roi or -1e9) < DB.minRoi then keep = false end
                 end
-                if keep and DB.onlyCraftable then
+                if isStation then keep = true end
+                if query then keep, e.via = Hooks.Match(query, e.name, e.itemID, reagents) end
+                if not query and not isStation and keep and DB.onlyCraftable then
                     for _, rg in ipairs(reagents) do
                         if Owned(rg.itemID) < rg.qty * N then keep = false; break end
                     end
                 end
-                if keep then list[#list + 1] = e else hiddenFilter = hiddenFilter + 1 end
+                if keep then list[#list + 1] = e elseif not query then hiddenFilter = hiddenFilter + 1 end
             end
         end
     end
@@ -910,6 +968,22 @@ local function SetFontSafe(obj, size, flags, role)
     if not ok then ok = obj:SetFont(FONT_INTER, sz, flags or "") end
     if not ok then ok = obj:SetFont(FONT_FALLBACK, size or 11, flags or "") end
     if not ok then obj:SetFont(FONT_FALLBACK2, size or 11, flags or "") end
+end
+
+-- Infobulle propre à l'addon, avec sa police : celle du jeu sert aussi aux autres addons, on n'y touche pas
+do
+    local tip = CreateFrame("GameTooltip", "EtchebestCookMasterTip", UIParent, "GameTooltipTemplate")
+    _G.EtchebestCookMasterTip = tip
+    local show = tip.Show
+    tip.Show = function(self)
+        for i = 1, tonumber(self:NumLines()) or 0 do
+            for _, side in ipairs({ "TextLeft", "TextRight" }) do
+                local fs = _G["EtchebestCookMasterTip" .. side .. i]
+                if fs then SetFontSafe(fs, i == 1 and 13 or 11) end
+            end
+        end
+        show(self)   -- après la police : la taille du cadre en dépend
+    end
 end
 
 local function AccentHex()
@@ -1210,7 +1284,7 @@ local function Checkbox(parent, text)
     b:SetChecked(false)
     b.hueOff = (btnN * 0.17) % 1
     b.hv = { aCur = 0, aTarget = 0, aApply = function(_, t)
-        local r, g, bl = Mix(C.text, { 1, 1, 1, 1 }, t)
+        local r, g, bl = Mix(b.tcol or C.text, { 1, 1, 1, 1 }, b.tcol and t * 0.35 or t)   -- tcol : couleur propre (rareté)
         b.text:SetTextColor(r, g, bl, 1)
         local z = KN * (1 + 0.1 * t)
         b.knob:SetSize(z, z)
@@ -1248,19 +1322,19 @@ local diffColors = { [0] = "ffff9a50", [1] = "ffffe14d", [2] = "ff5fe05f", [3] =
 local NAME_X = 30
 local ROW_H = 22
 local ICON_X, ICON_S = 6, 16
-Hooks.SetRowH = function(h, nameX) ROW_H = h; NAME_X = nameX; ICON_X, ICON_S = 10, 24 end
+Hooks.SetRowH = function(h, nameX) ROW_H = h; NAME_X = nameX; ICON_X, ICON_S = 13, 21 end
 -- r = distance au bord droit, w = largeur. Sans proc (tous les métiers sauf la cuisine),
 -- les deux colonnes "proc" disparaissent et les autres s'élargissent.
 local COLS = { "name", "cost", "sell", "sellProc", "profit", "profitProc", "roi" }
 local LAYOUTS = {
     full = {
-        name = { r = 530 }, cost = { r = 440, w = 84 }, sell = { r = 352, w = 84 },
-        sellProc = { r = 256, w = 92 }, profit = { r = 160, w = 92 },
-        profitProc = { r = 56, w = 100 }, roi = { r = 8, w = 44 },
+        name = { r = 530 }, cost = { r = 440, w = 73 }, sell = { r = 352, w = 73 },
+        sellProc = { r = 256, w = 73 }, profit = { r = 160, w = 73 },
+        profitProc = { r = 56, w = 73 }, roi = { r = 8, w = 44 },
     },
     simple = {
-        name = { r = 356 }, cost = { r = 256, w = 92 }, sell = { r = 160, w = 92 },
-        profit = { r = 56, w = 100 }, roi = { r = 8, w = 44 },
+        name = { r = 356 }, cost = { r = 256, w = 73 }, sell = { r = 160, w = 73 },
+        profit = { r = 56, w = 73 }, roi = { r = 8, w = 44 },
     },
 }
 local HEAD_TITLES = {
@@ -1273,7 +1347,7 @@ local COL_GAP = 16
 local LINE_SHIFT = 4   -- décale les traits vers la colonne de droite, loin des montants
 local function ColLayout()
     local base = CurrentLayout()
-    local res, r = {}, 8
+    local res, r = {}, 13
     for i = #COLS, 2, -1 do
         local key = COLS[i]
         local b = base[key]
@@ -1364,12 +1438,12 @@ local function ShowTooltip(row)
     local e = row.entry
     if not e then return end
     local N = math.max(1, DB.crafts or 1)
-    GameTooltip:SetOwner(row, "ANCHOR_RIGHT")
-    GameTooltip:AddLine(e.name, 1, 1, 1)
-    GameTooltip:AddDoubleLine("Crafts calculés", tostring(N), 0.7, 0.7, 0.7, 1, 1, 1)
+    EtchebestCookMasterTip:SetOwner(row, "ANCHOR_RIGHT")
+    EtchebestCookMasterTip:AddLine(e.name, 1, 1, 1)
+    EtchebestCookMasterTip:AddDoubleLine("Crafts calculés", tostring(N), 0.7, 0.7, 0.7, 1, 1, 1)
     if e.reagents and #e.reagents > 0 then
-        GameTooltip:AddLine(" ")
-        GameTooltip:AddLine("Composants (par craft)", AR())
+        EtchebestCookMasterTip:AddLine(" ")
+        EtchebestCookMasterTip:AddLine("Composants (par craft)", AR())
         local sum = 0
         for _, rg in ipairs(e.reagents) do
             local right, cr, cg, cb
@@ -1380,48 +1454,48 @@ local function ShowTooltip(row)
             else
                 right, cr, cg, cb = "prix introuvable", 1, 0.4, 0.4
             end
-            GameTooltip:AddDoubleLine(rg.qty .. "× " .. ItemName(rg.itemID), right, 1, 1, 1, cr, cg, cb)
+            EtchebestCookMasterTip:AddDoubleLine(rg.qty .. "× " .. ItemName(rg.itemID), right, 1, 1, 1, cr, cg, cb)
             if rg.ah and rg.vendor then
-                GameTooltip:AddLine(string.format("    Marchand %s · HV %s  -  moins cher : %s",
+                EtchebestCookMasterTip:AddLine(string.format("    Marchand %s · HV %s  -  moins cher : %s",
                     Money(rg.vendor * rg.qty), Money(rg.ah * rg.qty), rg.src), 0.55, 0.55, 0.6)
             end
         end
         if N > 1 then
-            GameTooltip:AddDoubleLine("Composants × " .. N .. " crafts", Money(sum * N), 0.7, 0.7, 0.7, 1, 1, 1)
+            EtchebestCookMasterTip:AddDoubleLine("Composants × " .. N .. " crafts", Money(sum * N), 0.7, 0.7, 0.7, 1, 1, 1)
         end
         for _, st in ipairs(e.stations or {}) do
             local lbl = st.name .. " (poste, compté 1 fois)"
-            GameTooltip:AddDoubleLine(lbl, st.charge and Money(st.charge) or "prix introuvable",
+            EtchebestCookMasterTip:AddDoubleLine(lbl, st.charge and Money(st.charge) or "prix introuvable",
                 0.6, 0.7, 0.85, 0.9, 0.9, 0.9)
         end
-        GameTooltip:AddLine(" ")
+        EtchebestCookMasterTip:AddLine(" ")
     end
-    if N > 1 then GameTooltip:AddDoubleLine("Coût total (" .. N .. " crafts)", Money(e.cost), 0.7, 0.7, 0.7, 1, 1, 1) end
-    GameTooltip:AddDoubleLine(N > 1 and "Coût moyen par craft" or "Coût par craft", Money(e.unitCost), 0.7, 0.7, 0.7, 1, 1, 1)
-    GameTooltip:AddDoubleLine("Objets par craft", string.format("%.2f", e.baseQty), 0.7, 0.7, 0.7, 1, 1, 1)
+    if N > 1 then EtchebestCookMasterTip:AddDoubleLine("Coût total (" .. N .. " crafts)", Money(e.cost), 0.7, 0.7, 0.7, 1, 1, 1) end
+    EtchebestCookMasterTip:AddDoubleLine(N > 1 and "Coût moyen par craft" or "Coût par craft", Money(e.unitCost), 0.7, 0.7, 0.7, 1, 1, 1)
+    EtchebestCookMasterTip:AddDoubleLine("Objets par craft", string.format("%.2f", e.baseQty), 0.7, 0.7, 0.7, 1, 1, 1)
     if state.isCooking then
-        GameTooltip:AddDoubleLine("Avec proc", string.format("%.2f", e.baseQty * (1 + DB.cordonChance)),
+        EtchebestCookMasterTip:AddDoubleLine("Avec proc", string.format("%.2f", e.baseQty * (1 + DB.cordonChance)),
             0.7, 0.7, 0.7, 0.4, 1, 0.4)
     end
     if e.sold then
-        GameTooltip:AddDoubleLine("Vendus / jour (région)", string.format("%.1f", e.sold), 0.7, 0.7, 0.7, 1, 1, 1)
+        EtchebestCookMasterTip:AddDoubleLine("Vendus / jour (région)", string.format("%.1f", e.sold), 0.7, 0.7, 0.7, 1, 1, 1)
     end
     if e.stations and #e.stations > 0 then
-        GameTooltip:AddLine("Poste de travail requis : son prix est ajouté une seule fois au coût, quel que soit le nombre de crafts.", 0.6, 0.7, 0.85, true)
+        EtchebestCookMasterTip:AddLine("Poste de travail requis : son prix est ajouté une seule fois au coût, quel que soit le nombre de crafts.", 0.6, 0.7, 0.85, true)
     end
     local adv = e.itemID and Advice(e.itemID)
     if adv then
-        GameTooltip:AddLine(" ")
-        GameTooltip:AddLine("Journal (coût réel)", AR())
-        GameTooltip:AddDoubleLine("Coût réel par unité", Money(adv.unit), 0.7, 0.7, 0.7, 1, 1, 1)
-        GameTooltip:AddDoubleLine("Seuil de rentabilité", Money(adv.be), 0.7, 0.7, 0.7, 1, 1, 1)
-        GameTooltip:AddDoubleLine("Prix conseillé (+" .. (DB.logMargin or 10) .. " %)", Money(adv.rec), 0.7, 0.7, 0.7, AR())
+        EtchebestCookMasterTip:AddLine(" ")
+        EtchebestCookMasterTip:AddLine("Journal (coût réel)", AR())
+        EtchebestCookMasterTip:AddDoubleLine("Coût réel par unité", Money(adv.unit), 0.7, 0.7, 0.7, 1, 1, 1)
+        EtchebestCookMasterTip:AddDoubleLine("Seuil de rentabilité", Money(adv.be), 0.7, 0.7, 0.7, 1, 1, 1)
+        EtchebestCookMasterTip:AddDoubleLine("Prix conseillé (+" .. (DB.logMargin or 10) .. " %)", Money(adv.rec), 0.7, 0.7, 0.7, AR())
     end
     if e.missing then
-        GameTooltip:AddLine("Un ou plusieurs prix sont introuvables.", 1, 0.5, 0.3)
+        EtchebestCookMasterTip:AddLine("Un ou plusieurs prix sont introuvables.", 1, 0.5, 0.3)
     end
-    GameTooltip:AddLine("Clic : ouvrir la recette (ou chercher composants + objet si l'HV est ouvert)  ·  Maj+clic : lier  ·  Clic droit : ajouter à la liste de courses", 0.5, 0.5, 0.56, true)
-    GameTooltip:Show()
+    EtchebestCookMasterTip:AddLine("Clic : ouvrir la recette (ou chercher composants + objet si l'HV est ouvert)  ·  Maj+clic : lier  ·  Clic droit : ajouter à la liste de courses", 0.5, 0.5, 0.56, true)
+    EtchebestCookMasterTip:Show()
 end
 
 local function GetRow(i)
@@ -1518,14 +1592,14 @@ local function GetRow(i)
 
     r.f = {}
     for _, key in ipairs(COLS) do
-        local fs = Label(r, 11, C.text, key == "name" and "LEFT" or "RIGHT")
-        if key ~= "name" then SetFontSafe(fs, 11, "", "num") end
+        local fs = Label(r, 13, C.text, key == "name" and "LEFT" or "RIGHT")
+        if key ~= "name" then SetFontSafe(fs, 13, "", "num") end
         fs:SetWordWrap(false)
         PlaceCol(fs, r, key)
         r.f[key] = fs
     end
     r:SetScript("OnEnter", function(self) AnimTo(self, 1); ShowTooltip(self) end)
-    r:SetScript("OnLeave", function(self) AnimTo(self, 0); GameTooltip:Hide() end)
+    r:SetScript("OnLeave", function(self) AnimTo(self, 0); EtchebestCookMasterTip:Hide() end)
     r:SetScript("OnClick", function(self, button)
         if not self.entry then return end
         if button == "RightButton" then
@@ -1638,6 +1712,11 @@ Refresh = function()
     UpdateHeads()
     state.list = list
     frame.empty:SetShown(#list == 0)
+    frame.empty:SetText(state.search and "Aucune recette trouvée dans ce métier." or "Choisis un métier avec le bouton « Métier », puis clique sur Actualiser.")
+    if state.searchWait and state.search and (state.searchTry or 0) < 3 then   -- noms d'objets en cours de chargement
+        state.searchTry = (state.searchTry or 0) + 1
+        C_Timer.After(0.8, function() if state.search then Refresh() end end)
+    end
 
     -- Adaptation au métier : case proc et colonnes proc réservées à la cuisine
     local cooking = state.isCooking and true or false
@@ -1665,7 +1744,7 @@ Refresh = function()
         local f = r.f
         f.name:SetText("|c" .. (diffColors[e.diff or -1] or "fff0f0f5") .. e.name .. "|r" ..
             StationTag(e) ..
-            (e.learned and "" or "  |cff7a7a85[non apprise]|r"))
+            (e.learned and "" or "  |cff7a7a85[non apprise]|r") .. (e.isStation and "  |cff8b919c· poste de travail|r" or "") .. (e.via and ("  |cff8b919c· " .. e.via .. "|r") or ""))
         f.cost:SetText(e.missing and Dim(Money(e.cost)) or Money(e.cost))
         f.sell:SetText(Money(e.sell))
         if e.missing then
@@ -1686,7 +1765,9 @@ Refresh = function()
 
     local info = string.format("Calcul pour %d craft%s · commission HV %d %%",
         DB.crafts, DB.crafts > 1 and "s" or "", (DB.ahCut or 5))
-    if DB.minSold > 0 then
+    if state.search then
+        info = string.format("%d recette%s trouvée%s · filtres ignorés pendant la recherche", #list, #list > 1 and "s" or "", #list > 1 and "s" or "")
+    elseif DB.minSold > 0 then
         if TSM_API then
             info = info .. string.format(" · filtre : min. %d vendus/jour (%d masquée%s)",
                 DB.minSold, state.hidden or 0, (state.hidden or 0) > 1 and "s" or "")
@@ -1873,7 +1954,7 @@ local ACCENTS = {
 }
 local OPTION_KEYS = {
     "source", "tsmBuy", "tsmSell", "useVendor", "ahCut", "sellAdjust", "cordon", "cordonChance", "procMode",
-    "useStations", "minSold", "deQ2", "deQ3", "deQ4", "deOnly", "deMinSold", "deMargin", "deMaxPrice", "deBudget", "minProfit", "minRoi", "hideLoss", "hideMissing", "onlyCraftable",
+    "useStations", "minSold", "deQ2", "deQ3", "deQ4", "deOnly", "deMinSold", "deMargin", "deMaxPrice", "deBudget", "deNexus", "slotVol", "slotFree", "minProfit", "minRoi", "hideLoss", "hideMissing", "onlyCraftable",
     "showUnlearned", "sortBy", "sortDesc", "logMargin", "logBuy", "logAll", "logCrafts", "animations", "theme", "minimapHide", "dockTrade", "dockAH", "shopOwned", "shopBank", "showShop", "scale", "opacity",
 }
 
@@ -1894,8 +1975,8 @@ end
 
 local function BuildOptions()
     local sf = CreateFrame("ScrollFrame", nil, frame)
-    sf:SetPoint("TOPLEFT", 16, -96)
-    sf:SetPoint("BOTTOMRIGHT", -26, 14)
+    sf:SetPoint("TOPLEFT", 21, -104)
+    sf:SetPoint("BOTTOMRIGHT", -34, 13)
     local content = CreateFrame("Frame", nil, sf)
     content:SetSize(700, 10)
     sf:SetScrollChild(content)
@@ -2073,6 +2154,8 @@ local function BuildOptions()
         function(n) DB.cordonChance = n / 100 end, 0, 100)
     Toggle("Compter les postes de travail", "Four en fer, forge arcanique... ajoutés une fois au coût",
         function() return DB.useStations ~= false end, function(v) DB.useStations = v end)
+    Toggle("Compter le cristal de nexus au dez", "Objets bleus : 0,5 à 1 % de chance seulement, ça gonfle la valeur moyenne",
+        function() return DB.deNexus end, function(v) DB.deNexus = v end)
 
     -- ================= FILTRES =================
     Section("Filtres")
@@ -2214,19 +2297,19 @@ end
 -- Onglet Journal
 ---------------------------------------------------------------------
 local JC = {   -- colonnes du tableau produits (r = distance au bord droit)
-    { key = "market", title = "HV ACTUEL",   r = 8,   w = 92 },
-    { key = "rec",    title = "CONSEILLÉ",   r = 104, w = 96 },
-    { key = "be",     title = "SEUIL",       r = 204, w = 96 },
-    { key = "unit",   title = "COÛT/UNITÉ",  r = 304, w = 96 },
-    { key = "total",  title = "COÛT TOTAL",  r = 404, w = 96 },
-    { key = "units",  title = "UNITÉS",      r = 504, w = 56 },
+    { key = "market", title = "HV ACTUEL",   r = 13,  w = 76 },
+    { key = "rec",    title = "CONSEILLÉ",   r = 102, w = 76 },
+    { key = "be",     title = "SEUIL",       r = 191, w = 76 },
+    { key = "unit",   title = "COÛT/UNITÉ",  r = 280, w = 76 },
+    { key = "total",  title = "COÛT TOTAL",  r = 369, w = 76 },
+    { key = "units",  title = "UNITÉS",      r = 458, w = 55 },
 }
-local J_NAME_R = 570
+local J_NAME_R = 526
 
 local function BuildJournal()
     local jv = CreateFrame("Frame", nil, frame)
-    jv:SetPoint("TOPLEFT", 16, -96)
-    jv:SetPoint("BOTTOMRIGHT", -16, 14)
+    jv:SetPoint("TOPLEFT", 21, -104)
+    jv:SetPoint("BOTTOMRIGHT", -21, 21)
     jv:Hide()
     frame.jv = jv
 
@@ -2242,12 +2325,12 @@ local function BuildJournal()
         Refresh()
     end)
     b1:HookScript("OnEnter", function(self)
-        GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-        GameTooltip:AddLine("Achat non détecté ?", 1, 1, 1)
-        GameTooltip:AddLine("Enregistre ce qu'il te manque pour ta liste de courses, valorisé au prix HV actuel.", 0.8, 0.8, 0.8, true)
-        GameTooltip:Show()
+        EtchebestCookMasterTip:SetOwner(self, "ANCHOR_BOTTOM")
+        EtchebestCookMasterTip:AddLine("Achat non détecté ?", 1, 1, 1)
+        EtchebestCookMasterTip:AddLine("Enregistre ce qu'il te manque pour ta liste de courses, valorisé au prix HV actuel.", 0.8, 0.8, 0.8, true)
+        EtchebestCookMasterTip:Show()
     end)
-    b1:HookScript("OnLeave", function() GameTooltip:Hide() end)
+    b1:HookScript("OnLeave", function() EtchebestCookMasterTip:Hide() end)
 
     local lm = Label(jv, 11, C.text, "LEFT")
     lm:SetPoint("LEFT", b1, "RIGHT", 18, 0)
@@ -2275,28 +2358,28 @@ local function BuildJournal()
     pc:SetText("%")
 
     local bclr = FlatButton(jv, 130, 24, "Vider le journal")
-    bclr:SetPoint("TOPRIGHT", -12, 0)
+    bclr:SetPoint("TOPRIGHT", -13, 0)
     bclr:SetScript("OnClick", function()
         if not IsShiftKeyDown() then Chat("maintiens Maj en cliquant pour vider le journal."); return end
         DB.journal = {}; J(); Chat("journal vidé."); Refresh()
     end)
 
     local hint = Label(jv, 10, C.muted, "LEFT")
-    hint:SetPoint("TOPLEFT", 0, -32)
+    hint:SetPoint("TOPLEFT", 0, -37)
     hint:SetPoint("RIGHT", jv, "RIGHT", -12, 0)
     hint:SetWordWrap(false)
     hint:SetText("Achats HV et crafts détectés automatiquement · prix conseillé = seuil de rentabilité (commission incluse) + marge · Maj + clic droit sur un produit : le retirer")
 
     local jhead = CreateFrame("Frame", nil, jv)
-    jhead:SetPoint("TOPLEFT", 0, -54)
-    jhead:SetPoint("TOPRIGHT", -12, -54)
+    jhead:SetPoint("TOPLEFT", 0, -67)
+    jhead:SetPoint("TOPRIGHT", -13, -67)
     jhead:SetHeight(20)
     local hline = jhead:CreateTexture(nil, "ARTWORK")
     hline:SetColorTexture(unpack(C.border)); Tint(hline, "border")
     hline:SetPoint("BOTTOMLEFT"); hline:SetPoint("BOTTOMRIGHT"); hline:SetHeight(1)
-    if Hooks.fx then hline:Hide(); Hooks.FxPanel(jv, 0, -50, -12, 0) end
+    if Hooks.fx then hline:Hide(); Hooks.FxPanel(jv, 0, -62, -13, -8) end
     local hname = Label(jhead, 10, C.chalk, "LEFT")
-    hname:SetPoint("LEFT", 8, 0); hname:SetText("PRODUIT FABRIQUÉ")
+    hname:SetPoint("LEFT", 13, 0); hname:SetText("PRODUIT FABRIQUÉ")
     for _, c in ipairs(JC) do
         local fs = Label(jhead, 10, C.chalk, "RIGHT")
         fs:SetPoint("RIGHT", jhead, "RIGHT", -c.r, 0)
@@ -2305,15 +2388,15 @@ local function BuildJournal()
     end
 
     local sf = CreateFrame("ScrollFrame", nil, jv)
-    sf:SetPoint("TOPLEFT", 0, -78)
-    sf:SetPoint("BOTTOMRIGHT", -12, 0)
+    sf:SetPoint("TOPLEFT", 0, -93)
+    sf:SetPoint("BOTTOMRIGHT", -13, 0)
     local content = CreateFrame("Frame", nil, sf)
     content:SetSize(700, 10)
     sf:SetScrollChild(content)
     sf:SetScript("OnSizeChanged", function(_, w) content:SetWidth(math.max(1, w)) end)
     frame.jSF, frame.jContent = sf, content
 
-    local JROW = 22
+    local JROW = 26
     local jrows = {}
     local function JRow(i)
         local r = jrows[i]
@@ -2330,12 +2413,12 @@ local function BuildJournal()
         r.hl:SetColorTexture(unpack(C.hover))
         OnAccent(function() r.hl:SetColorTexture(unpack(C.hover)) end)
         r.hl:SetAlpha(0)
-        r.name = Label(r, 11, C.text, "LEFT")
+        r.name = Label(r, 13, C.text, "LEFT")
         r.name:SetWordWrap(false)
         r.f = {}
         for _, c in ipairs(JC) do
-            local fs = Label(r, 11, C.text, "RIGHT")
-            SetFontSafe(fs, 11, "", "num")
+            local fs = Label(r, 13, C.text, "RIGHT")
+            SetFontSafe(fs, 13, "", "num")
             fs:SetPoint("RIGHT", r, "RIGHT", -c.r, 0)
             fs:SetWidth(c.w)
             r.f[c.key] = fs
@@ -2346,7 +2429,7 @@ local function BuildJournal()
             AnimTo(self, self.tip and 1 or 0)
             if self.tip then self.tip(self) end
         end)
-        r:SetScript("OnLeave", function(self) AnimTo(self, 0); GameTooltip:Hide() end)
+        r:SetScript("OnLeave", function(self) AnimTo(self, 0); EtchebestCookMasterTip:Hide() end)
         r:SetScript("OnClick", function(self)
             if not self.outID then return end
             if IsShiftKeyDown() then J().prod[self.outID] = nil; Refresh()
@@ -2360,7 +2443,7 @@ local function BuildJournal()
         r.bg:SetColorTexture(unpack(i % 2 == 0 and C.zebra or { 0, 0, 0, 0 }))
         r.tip, r.outID = nil, nil
         r.name:ClearAllPoints()
-        r.name:SetPoint("LEFT", r, "LEFT", 8, 0)
+        r.name:SetPoint("LEFT", r, "LEFT", 13, 0)
         if kind == "prod" then
             r.name:SetPoint("RIGHT", r, "RIGHT", -J_NAME_R, 0)
             for _, fs in pairs(r.f) do fs:Show() end
@@ -2371,21 +2454,21 @@ local function BuildJournal()
     end
 
     local function ProdTip(self, id, p, a)
-        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:AddLine(ItemName(id), 1, 1, 1)
-        GameTooltip:AddDoubleLine("Crafts enregistrés", tostring(p.crafts), 0.7, 0.7, 0.7, 1, 1, 1)
-        GameTooltip:AddDoubleLine("Unités produites (estim.)", string.format("%.1f", p.units), 0.7, 0.7, 0.7, 1, 1, 1)
-        GameTooltip:AddDoubleLine("Coût total des composants", Money(p.cost), 0.7, 0.7, 0.7, 1, 1, 1)
+        EtchebestCookMasterTip:SetOwner(self, "ANCHOR_RIGHT")
+        EtchebestCookMasterTip:AddLine(ItemName(id), 1, 1, 1)
+        EtchebestCookMasterTip:AddDoubleLine("Crafts enregistrés", tostring(p.crafts), 0.7, 0.7, 0.7, 1, 1, 1)
+        EtchebestCookMasterTip:AddDoubleLine("Unités produites (estim.)", string.format("%.1f", p.units), 0.7, 0.7, 0.7, 1, 1, 1)
+        EtchebestCookMasterTip:AddDoubleLine("Coût total des composants", Money(p.cost), 0.7, 0.7, 0.7, 1, 1, 1)
         if (p.est or 0) > 0 then
-            GameTooltip:AddDoubleLine("dont valorisé au prix actuel", Money(p.est), 0.7, 0.7, 0.7, 1, 0.8, 0.3)
-            GameTooltip:AddLine("Cette part n'avait pas été achetée via le journal : elle est estimée au prix du marché.", 0.8, 0.6, 0.3, true)
+            EtchebestCookMasterTip:AddDoubleLine("dont valorisé au prix actuel", Money(p.est), 0.7, 0.7, 0.7, 1, 0.8, 0.3)
+            EtchebestCookMasterTip:AddLine("Cette part n'avait pas été achetée via le journal : elle est estimée au prix du marché.", 0.8, 0.6, 0.3, true)
         end
-        GameTooltip:AddLine(" ")
-        GameTooltip:AddDoubleLine("Coût réel par unité", Money(a.unit), 0.7, 0.7, 0.7, 1, 1, 1)
-        GameTooltip:AddDoubleLine("Seuil de rentabilité", Money(a.be), 0.7, 0.7, 0.7, 1, 1, 1)
-        GameTooltip:AddDoubleLine("Conseillé (+" .. (DB.logMargin or 10) .. " %)", Money(a.rec), 0.7, 0.7, 0.7, AR())
-        GameTooltip:AddLine("Le seuil tient compte de la commission de l'HV (" .. (DB.ahCut or 5) .. " %). En dessous, tu perds de l'argent.", 0.6, 0.7, 0.85, true)
-        GameTooltip:Show()
+        EtchebestCookMasterTip:AddLine(" ")
+        EtchebestCookMasterTip:AddDoubleLine("Coût réel par unité", Money(a.unit), 0.7, 0.7, 0.7, 1, 1, 1)
+        EtchebestCookMasterTip:AddDoubleLine("Seuil de rentabilité", Money(a.be), 0.7, 0.7, 0.7, 1, 1, 1)
+        EtchebestCookMasterTip:AddDoubleLine("Conseillé (+" .. (DB.logMargin or 10) .. " %)", Money(a.rec), 0.7, 0.7, 0.7, AR())
+        EtchebestCookMasterTip:AddLine("Le seuil tient compte de la commission de l'HV (" .. (DB.ahCut or 5) .. " %). En dessous, tu perds de l'argent.", 0.6, 0.7, 0.85, true)
+        EtchebestCookMasterTip:Show()
     end
 
     frame.RefreshJournal = function()
@@ -2587,9 +2670,9 @@ Hooks.LayoutScan = function()
     local fits = not (l and r) or (r - l) >= 96 + 8 + 12
     b:ClearAllPoints(); st:ClearAllPoints()
     if fits then b:SetSize(96, 24); b:SetPoint("RIGHT", frame.profBtn, "LEFT", -8, 0)
-    else b:SetSize(96, 20); b:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -16, -124) end
-    if b:IsShown() and not fits then st:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -124, -128)
-    else st:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -16, -128) end
+    else b:SetSize(96, 20); b:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -21, -137) end
+    if b:IsShown() and not fits then st:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -129, -142)
+    else st:SetPoint("TOPRIGHT", frame, "TOPRIGHT", -21, -142) end
 end
 
 Hooks.SetAccent = function(r, g, b, preset)
@@ -2729,7 +2812,7 @@ Hooks.ShowDebug = function()
         sf:SetPoint("TOPLEFT", 16, -54); sf:SetPoint("BOTTOMRIGHT", -16, 46)
         local eb = CreateFrame("EditBox", nil, sf)
         eb:SetMultiLine(true); eb:SetAutoFocus(false)
-        if eb.SetFontObject then eb:SetFontObject("ChatFontNormal") end
+        SetFontSafe(eb, 11)
         eb:SetWidth(580)
         eb:SetScript("OnEscapePressed", function() f:Hide() end)
         sf:SetScrollChild(eb)
@@ -2765,7 +2848,7 @@ Hooks.ShowURL = function(name, url)
         f.eb = CreateFrame("EditBox", nil, f)
         f.eb:SetSize(392, 22); f.eb:SetPoint("TOPLEFT", 14, -36)
         f.eb:SetAutoFocus(false)
-        if f.eb.SetFontObject then f.eb:SetFontObject("ChatFontNormal") end
+        SetFontSafe(f.eb, 11)
         f.eb:SetScript("OnEscapePressed", function() f:Hide() end)
         f.eb:SetScript("OnEditFocusGained", function(self) self:HighlightText() end)
         f.hint = Label(f, 10, C.muted, "LEFT"); f.hint:SetPoint("BOTTOMLEFT", 14, 12)
@@ -2849,8 +2932,8 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             end
             local r = Find(BLUE, lvl)
             if not r then return end
-            -- cristal de nexus à 0,5 % ou moins : trop rare, on ne compte que l'éclat (quantité 0 = affiché, pas compté)
-            if r[4] and r[4] <= 0.005 then return { { r[3], 1, (1 - r[4]) * 100 }, { 20725, 0, r[4] * 100 } } end
+            -- cristal de nexus (1 % au mieux) : trop rare, on ne compte que l'éclat, sauf option (quantité 0 = affiché, pas compté)
+            if r[4] and not DB.deNexus then return { { r[3], 1, (1 - r[4]) * 100 }, { 20725, 0, r[4] * 100 } } end
             if r[4] then return { { r[3], 1 - r[4], (1 - r[4]) * 100 }, { 20725, r[4], r[4] * 100 } } end
             return { { r[3], 1, 100 } }
         elseif q == 4 then
@@ -2858,6 +2941,117 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             return r and { { r[3], r[4], 100 } }
         end
     end
+
+    -----------------------------------------------------------------
+    -- Récupérateur arcanique : objet de camp qui améliore le dez des verts pendant 15 minutes
+    -----------------------------------------------------------------
+    local SV = { ITEM = 279985, SPELL = 1307223, AURA = 1283701, LAST = 900 }
+    Hooks.Salvager = SV
+    local function Plain(v) return v ~= nil and not (issecretvalue and issecretvalue(v)) end
+    function SV.Name()
+        local n = C_Spell and C_Spell.GetSpellName and C_Spell.GetSpellName(SV.SPELL)
+        return n or C_Item and C_Item.GetItemNameByID and C_Item.GetItemNameByID(SV.ITEM) or "Récupérateur arcanique"
+    end
+    function SV.Auras(fn)   -- fn(nom, id) sur chaque amélioration du joueur ; s'arrête si fn renvoie vrai
+        if not (C_UnitAuras and C_UnitAuras.GetAuraDataByIndex) then return end
+        for i = 1, 60 do
+            local ok, a = pcall(C_UnitAuras.GetAuraDataByIndex, "player", i, "HELPFUL")
+            if not ok or not a then return end
+            if Plain(a.name) and Plain(a.spellId) and fn(a.name, a.spellId) then return true end
+        end
+    end
+    function SV.Scan()
+        -- l'amélioration ne porte pas le nom de l'objet : « Désenchantement amplifié »
+        local n1 = C_Spell and C_Spell.GetSpellName and C_Spell.GetSpellName(SV.AURA) or "Désenchantement amplifié"
+        SV.on = SV.Auras(function(name, id) return id == SV.AURA or name == n1 end) or false
+        return SV.on
+    end
+    function SV.Count() return C_Item and C_Item.GetItemCount and C_Item.GetItemCount(SV.ITEM) or 0 end
+    function SV.Wait()   -- secondes avant de pouvoir le poser (tous les objets de camp partagent la recharge)
+        local get = C_Container and C_Container.GetItemCooldown or C_Item and C_Item.GetItemCooldown or GetItemCooldown
+        if not get then return 0 end
+        local ok, a, d = pcall(get, SV.ITEM)
+        if not ok or not Plain(a) or not Plain(d) or type(a) ~= "number" or type(d) ~= "number" or d <= 2 then return 0 end
+        return math.max(0, a + d - GetTime())
+    end
+    function SV.Left()   -- secondes restantes, seulement si c'est moi qui l'ai posé
+        local l = DB.salvT and SV.LAST - (time() - DB.salvT) or 0
+        return l > 0 and l <= SV.LAST and l or nil
+    end
+    function SV.Clock(l) return string.format("%d:%02d", math.floor(l / 60), math.floor(l % 60)) end
+    -- Rythme réel : secondes entre deux débuts de dez à la suite, moyenne glissante (les pauses ne comptent pas)
+    function SV.Beat()
+        local now = GetTime()
+        local gap = SV.beat and now - SV.beat or 0
+        if gap >= 1.5 then
+            SV.beat = now
+            if gap <= 12 then DB.dezPace = (DB.dezPace or 5) * 0.7 + gap * 0.3 end
+        elseif not SV.beat then SV.beat = now end
+    end
+    function SV.Room(sec) return math.floor(sec / math.max(1.5, DB.dezPace or 5)) end   -- nombre de dez possibles en sec secondes
+    function SV.Greens()   -- verts des sacs qui peuvent profiter du bonus
+        local n = 0
+        for _, e in ipairs(state.deAll or {}) do if e.q == 2 and e.verdict ~= "set" and e.verdict ~= "rank" then n = n + 1 end end
+        return n
+    end
+    -- Texte et couleur de l'état ; 3e valeur : prêt à poser. nil s'il n'y a rien à dire
+    function SV.Status()
+        local left = SV.Left()
+        if SV.on then return "BONUS actif" .. (left and "  ·  encore " .. SV.Clock(left) .. "  ·  environ " .. SV.Room(left) .. " dez" or ""), { 0.55, 0.72, 1 } end
+        if left then return "Posé  ·  " .. SV.Clock(left) .. "  ·  bonus non reçu, rapproche-toi", { 1, 0.7, 0.36 } end
+        if SV.Count() <= 0 then return end
+        local w = SV.Wait()
+        if w > 0 then return "Prêt dans " .. (w >= 60 and math.ceil(w / 60) .. " min" or math.ceil(w) .. " s"), { 0.56, 0.575, 0.61 } end
+        if IsOutdoors and not IsOutdoors() then return "Disponible (dehors, près d'un feu)", { 0.29, 0.87, 0.5 } end
+        return "Disponible (près d'un feu)", { 0.29, 0.87, 0.5 }, true
+    end
+    -- Moyenne des quantités reçues par rapport à la normale, avec ou sans le Récupérateur
+    function SV.Stats(with)
+        local n, sum = 0, 0
+        for _, b in ipairs(DB.deBuys) do if b.xr and (b.bon and true or false) == with then n = n + 1; sum = sum + b.xr end end
+        return n, n > 0 and (sum / n - 1) * 100 or 0
+    end
+    -- Avant la 7.23, l'amélioration n'était pas reconnue : les dez faits pendant les 15 minutes de la dernière pose sont reclassés « avec »
+    function SV.Mend()
+        if DB.salvMend then return end
+        DB.salvMend = true
+        local t, n = DB.salvT, 0
+        for _, b in ipairs(t and DB.deBuys or {}) do
+            if b.xr and not b.bon and b.dt and b.dt >= t and b.dt <= t + SV.LAST then b.bon = true; n = n + 1 end
+        end
+        if n > 0 then Log("Récupérateur arcanique : " .. n .. " dez reclassés avec le bonus") end
+    end
+    function SV.Poll()   -- prévient dans le chat quand la recharge se termine
+        local ready = SV.Count() > 0 and SV.Wait() == 0 and not SV.Left()
+        if ready and SV.was == false and Hooks.IsEnchanter() then Chat(SV.Name() .. " est de nouveau disponible : pose-le près d'un feu de camp avant de dez tes verts.") end
+        SV.was = ready and true or false
+        if SV.Left() or SV.on then SV.Scan() end
+        Hooks.DezSoon()
+        C_Timer.After(15, SV.Poll)
+    end
+    local sve = CreateFrame("Frame")
+    for _, n in ipairs({ "UNIT_AURA", "UNIT_SPELLCAST_SUCCEEDED" }) do
+        if sve.RegisterUnitEvent then pcall(sve.RegisterUnitEvent, sve, n, "player") else pcall(sve.RegisterEvent, sve, n) end
+    end
+    pcall(sve.RegisterEvent, sve, "PLAYER_ENTERING_WORLD")
+    sve:SetScript("OnEvent", function(_, event, unit, _, spell)
+        if event == "PLAYER_ENTERING_WORLD" then
+            C_Timer.After(3, function() SV.Mend(); SV.Scan(); if not SV.poll then SV.poll = true; SV.Poll() end end)
+        elseif unit ~= "player" then return
+        elseif event == "UNIT_AURA" then
+            if SV.soon then return end
+            SV.soon = true
+            C_Timer.After(0.3, function()
+                SV.soon = false
+                local was = SV.on
+                if SV.Scan() ~= (was or false) then Log("Récupérateur arcanique : bonus " .. (SV.on and "actif" or "terminé")); Hooks.DezSoon() end
+            end)
+        elseif Plain(spell) and spell == SV.SPELL then
+            DB.salvT = time()
+            Log("Récupérateur arcanique posé")
+            Hooks.DezSoon()
+        end
+    end)
 
     local function TSMKey(link, id)
         if TSM_API and TSM_API.ToItemString then
@@ -2965,6 +3159,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
                             local eff, _, base = C_Item.GetDetailedItemLevelInfo(link)
                             local lvl = (base and base > 0) and base or eff or 0
                             local lots, guess = Outcomes(class == 2, q, lvl)
+                            if SV.on and q == 2 and lots then for k = 1, 2 do lots[k][2] = lots[k][2] + 0.5 * lots[k][3] / 100 end end
                             local function Why(t)
                                 diag[#diag + 1] = string.format("%s (id %d, qualité %d, niveau %s/%s, %s, %s) : %s", name, id, q, tostring(base), tostring(eff),
                                     class == 2 and "arme" or "armure", (ci.isBound or bind == 1) and "lié" or "non lié", t)
@@ -3015,9 +3210,9 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
     Hooks.DezScan = ScanBags
 
     local COLD = {   -- r = distance au bord droit, w = largeur
-        { "gain", "GAIN SI DEZ", 158, 80 }, { "vendor", "PNJ", 252, 68 }, { "rate", "VENTES/J", 334, 56 }, { "ah", "HV NET", 404, 72 }, { "de", "DÉSENCH.", 490, 72 },
+        { "gain", "GAIN SI DEZ", 158, 76 }, { "vendor", "PNJ", 247, 76 }, { "rate", "VENTES/J", 336, 50 }, { "ah", "HV NET", 399, 76 }, { "de", "DÉSENCH.", 488, 76 },
     }
-    local NAME_R, ROWH = 576, 38
+    local NAME_R, ROWH = 577, 34
     local function Num(v)   -- 0,3 / 4,2 / 57
         if v >= 10 then return string.format("%d", v + 0.5) end
         return (string.format("%.1f", v):gsub("%.0$", ""):gsub("%.", ","))
@@ -3060,34 +3255,112 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
     end
     local function KeyID(k) return (k.itemID or 0) .. ":" .. (k.itemLevel or 0) .. ":" .. (k.itemSuffix or 0) end
     local tick, aev = CreateFrame("Frame"), CreateFrame("Frame")
-    local function Scanning() return AS.state == "browse" or AS.state == "filter" or AS.state == "search" end
+    -- Qualités cochées ; et parmi elles, celles que le scan en mémoire ne contient pas encore
+    AS.have = {}
+    local QN = { [2] = { "vert", "Uncommon" }, [3] = { "bleu", "Rare" }, [4] = { "violet", "Epic" } }
+    function AS.On() local t = {}; for q = 2, 4 do if DB["deQ" .. q] then t[#t + 1] = q end end return t end
+    function AS.Missing() local t = {}; for q = 2, 4 do if DB["deQ" .. q] and not AS.have[q] then t[#t + 1] = q end end return t end
+    function AS.Names(t, sep) local o = {}; for _, q in ipairs(t) do o[#o + 1] = QN[q][1] .. "s" end return table.concat(o, sep or " et ") end
+    -- Filtre par niveau d'objet : renvoie mini, maxi (nil, nil sans filtre) ; bornes acceptées dans les deux sens
+    function AS.Lvl()
+        local a, b = DB.deLvlMin, DB.deLvlMax
+        if not a and not b then return end
+        a, b = a or 0, b or 999
+        return math.min(a, b), math.max(a, b)
+    end
+    function AS.InLvl(l) local a, b = AS.Lvl(); return not a or l >= a and l <= b end
+    function AS.LvlText()
+        local a, b = AS.Lvl()
+        return not a and "" or a == b and "de niveau " .. a or b == 999 and "à partir du niveau " .. a or a == 0 and "jusqu'au niveau " .. b or "de niveau " .. a .. " à " .. b
+    end
+    function AS.LvlTip(owner)
+        local T = EtchebestCookMasterTip
+        T:SetOwner(owner, "ANCHOR_BOTTOMRIGHT"); T:AddLine("Chercher par niveau d'objet", 1, 1, 1)
+        T:AddLine("N'affiche que les annonces entre ces deux niveaux, et vérifie ces objets en priorité. Une case vide = pas de limite. Pas besoin de rescanner.", 0.8, 0.8, 0.8, true)
+        T:AddLine("C'est le niveau de l'objet, pas celui demandé pour le porter : c'est lui qui décide des compos.", 1, 0.7, 0.36, true)
+        T:AddLine(" ")
+        T:AddDoubleLine("Niveau", "Poussière des verts", 0.56, 0.58, 0.61, 0.56, 0.58, 0.61)
+        for _, r in ipairs(DUST) do
+            local on = DB.deLvlMin or DB.deLvlMax
+            local a, b = AS.Lvl()
+            local hit = on and r[1] <= b and r[2] >= a
+            T:AddDoubleLine(r[2] == 99 and r[1] .. " et plus" or r[1] .. " à " .. r[2], ItemName(r[3]), hit and 1 or 0.8, hit and 0.7 or 0.8, hit and 0.36 or 0.8, 1, 1, 1)
+        end
+        T:Show()
+    end
+    local function Scanning() return AS.state == "mats" or AS.state == "browse" or AS.state == "filter" or AS.state == "search" end
 
     -- Applique les réglages au scan gardé en mémoire : lignes à afficher + objets encore à vérifier
     local function BuildRows()
         AS.vals = {}
-        local rows, todo, rank = {}, {}, EnchantRank()
+        local rows, todo, rank, count = {}, {}, EnchantRank(), 0
         for _, s in ipairs(AS.snap) do
-            local v = DB["deQ" .. s.q] and not DB.deIgnore[s.id] and DeValue(s.weapon, s.q, s.lvl)
+            local v = DB["deQ" .. s.q] and not DB.deIgnore[s.id] and AS.InLvl(s.lvl) and DeValue(s.weapon, s.q, s.lvl)
             if v and s.min <= PriceLimit(v.de) then
                 local lots = AS.lots[s.kid]
                 if not lots then s.est = v.de - s.min; todo[#todo + 1] = s
                 else
+                    local same = {}
                     for _, l in ipairs(lots) do
                         local lv = l.lvl and l.lvl ~= s.lvl and DeValue(s.weapon, s.q, l.lvl) or v
-                        if not AS.gone[l.auc] and not l.no and l.price <= PriceLimit(lv.de) and not (l.need and rank and rank < l.need) then
-                            rows[#rows + 1] = { auc = l.auc, s = s, id = s.id, link = l.link, q = s.q, lvl = l.lvl or s.lvl, icon = s.icon,
-                                name = l.name, lots = lv.lots, guess = lv.guess, de = lv.de, ah = l.price, ahOK = true, vendor = l.vendor,
-                                gain = lv.de - l.price, rate = l.price > 0 and (lv.de - l.price) / l.price * 100 or 0, verdict = "buy" }
+                        if not AS.gone[l.auc] and not l.no and AS.InLvl(l.lvl or s.lvl) and l.price <= PriceLimit(lv.de) and not (l.need and rank and rank < l.need) then
+                            count = count + 1
+                            local key = l.price .. ":" .. (l.lvl or 0) .. ":" .. l.name
+                            local g = same[key]
+                            if g then g.count = g.count + 1
+                            else
+                                g = { auc = l.auc, s = s, id = s.id, link = l.link, q = s.q, lvl = l.lvl or s.lvl, icon = s.icon,
+                                    name = l.name, lots = lv.lots, guess = lv.guess, de = lv.de, ah = l.price, ahOK = true, vendor = l.vendor,
+                                    gain = lv.de - l.price, rate = l.price > 0 and (lv.de - l.price) / l.price * 100 or 0, verdict = "buy", count = 1 }
+                                same[key] = g; rows[#rows + 1] = g
+                            end
                         end
                     end
                 end
             end
         end
         table.sort(todo, function(a, b) return a.est > b.est end)
-        AS.rows, AS.queue, AS.todo = rows, todo, #todo
+        AS.rows, AS.queue, AS.todo, AS.count = rows, todo, #todo, count
+    end
+    -- Avancement du scan, de 0 à 1. L'HV ne dit pas combien d'objets il va envoyer : on se cale sur le scan précédent
+    function AS.Key() return (AS.want and AS.want[2] and "2" or "") .. (AS.want and AS.want[3] and "3" or "") .. (AS.want and AS.want[4] and "4" or "") end
+    function AS.Frac()
+        local n, st = AS.total or 0, AS.state
+        if st == "mats" then return 0.01 end
+        if st == "browse" then
+            local est = DB.deScanN[AS.Key()]
+            local k = est and est > 0 and math.min(0.98, n / est) or 1 - math.exp(-n / 12000)
+            return 0.02 + 0.80 * k, est and est > 0 and k < 0.98
+        end
+        if st == "filter" then return 0.84 end
+        if st == "search" then return 0.86 + 0.14 * math.min(1, (AS.idx or 0) / math.max(1, #(AS.keys or {}))) end
+        return 1
+    end
+    -- « 42 % · encore 1 min 20 environ » (durée seulement quand le total est connu)
+    function AS.Prog()
+        local k, known = AS.Frac()
+        local t = math.floor(k * 100) .. " %"
+        local el = GetTime() - (AS.b0 or GetTime())
+        if known and el > 5 and k > 0.06 then
+            local left = el * (0.82 - k) / (k - 0.02)
+            left = math.max(5, math.ceil(left / 5) * 5)
+            t = t .. " · encore " .. (left >= 60 and string.format("%d min %02d", math.floor(left / 60), left % 60) or left .. " s") .. " environ"
+        end
+        return t
+    end
+    function AS.Bar()
+        local b = dv and dv.prog
+        if not b then return end
+        local on = Scanning() and dv.view == "buy"
+        b:SetShown(on and true or false)
+        if not on then AS.shown = nil; return end
+        local k = AS.Frac()
+        AS.shown = AS.shown and k >= AS.shown and AS.shown + (k - AS.shown) * 0.12 or k   -- avance en douceur
+        b.fill:SetWidth(math.max(1, AS.shown * math.max(1, b:GetWidth() or 1)))
     end
     local function ScanStop(state, msg)
         AS.state, AS.pending, AS.waiting = state or "idle", nil, nil
+        AS.Bar()
         tick:SetScript("OnUpdate", nil)
         if msg then Chat(msg) end
         RefreshDez()
@@ -3095,7 +3368,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
     local function Ask(name, ...) AS.pending, AS.waiting, AS.deadline = { name = name, ... }, nil, GetTime() + 30 end
 
     -- Réglages dont dépend la liste : s'ils changent pendant une vérification, il faut la compléter ensuite
-    local function Sig() return table.concat({ tostring(DB.deMargin), tostring(DB.deMaxPrice), tostring(DB.deQ2), tostring(DB.deQ3), tostring(DB.source) }, "|") end
+    local function Sig() return table.concat({ tostring(DB.deMargin), tostring(DB.deMaxPrice), tostring(DB.deQ2), tostring(DB.deQ3), tostring(DB.deQ4), tostring(DB.source), tostring(DB.deLvlMin), tostring(DB.deLvlMax) }, "|") end
     local Verify
     local function NextKey()
         AS.idx = AS.idx + 1
@@ -3105,7 +3378,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             local fail = 0
             for _, q in ipairs(AS.queue) do if q.tries == 1 then fail = fail + 1 end end
             local changed = AS.sig ~= Sig()
-            Log(string.format("vérification : %d objets, %d sans réponse, %d annonces, %d restants (marge %s %%%s)", #AS.keys, fail, #AS.rows, AS.todo,
+            Log(string.format("vérification : %d objets, %d sans réponse, %d annonces rentables, %d restants (marge %s %%%s)", #AS.keys, fail, AS.count, AS.todo,
                 tostring(DB.deMargin), changed and ", réglages changés entre-temps" or ""))
             ScanStop("done")
             if changed then Verify() elseif fail > 0 then Verify(true) end
@@ -3115,7 +3388,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         AS.state = "search"
         local sorts = Enum.AuctionHouseSortOrder and { { sortOrder = Enum.AuctionHouseSortOrder.Buyout, reverseSort = false } } or {}
         Ask("SendSearchQuery", AS.cur.key, sorts, true)
-        RefreshDez()
+        if GetTime() - (AS.drawn or 0) > 0.7 then AS.drawn = GetTime(); RefreshDez() end   -- inutile de tout recalculer à chaque objet
     end
     local Tick
     -- Revérifie un seul objet juste avant l'achat (au survol) : l'annonce existe encore, et le jeu l'a en mémoire
@@ -3173,13 +3446,20 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
                 end
                 if lvl <= 0 then lvl = ilvl or 0 end
                 local w = class == 2
-                -- inutile de charger la fiche si le prix dépasse déjà la valeur en vert ET en bleu
-                local a, b = lvl > 0 and DeValue(w, 2, lvl), lvl > 0 and DeValue(w, 3, lvl)
-                if lvl > 0 and (a or b) and min > math.max(a and a.de or 0, b and b.de or 0) then D.dear = D.dear + 1
+                if AS.want[q or 0] and lvl > 0 and min > 0 then
+                    D[q] = (D[q] or 0) + 1
+                    local v = DeValue(w, q, lvl)
+                    local near = AS.near[q]
+                    if v and v.de > 0 and min > v.de and (not near or min / v.de < near.k) then AS.near[q] = { k = min / v.de, min = min, de = v.de, id = id, lvl = lvl } end
+                end
+                -- inutile de charger la fiche si le prix dépasse déjà la valeur de toutes les qualités demandées
+                local best = 0   -- valeur au dez la plus haute parmi les qualités demandées
+                if lvl > 0 then for k in pairs(AS.want) do local v = DeValue(w, k, lvl); if v and v.de > best then best = v.de end end end
+                if best > 0 and min > best then D.dear = D.dear + 1
                 elseif not q or lvl <= 0 then
                     if C_Item.RequestLoadItemDataByID then C_Item.RequestLoadItemDataByID(id) end
                     AS.late[#AS.late + 1] = r
-                elseif q == 2 or q == 3 then
+                elseif AS.want[q] then
                     local v = DeValue(w, q, lvl)
                     if not v then D.noval = D.noval + 1
                     elseif min > v.de then D.dear = D.dear + 1
@@ -3194,10 +3474,17 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         end
         local D = AS.diag
         D.late = #AS.late
-        AS.all, AS.late, AS.time = {}, {}, GetTime()
+        AS.all, AS.late, AS.time = {}, {}, AS.keep or GetTime()
         BuildRows()
         Log(string.format("scan HV : %d objets lus, %d plus chers que leur dez, %d sans valeur connue, %d autres, %d fiches non chargées, %d gardés, %d avec tes réglages (marge %s %%)",
             AS.total or 0, D.dear, D.noval, D.other, D.late, #AS.snap, #AS.queue, tostring(DB.deMargin)))
+        for q = 2, 4 do
+            if AS.want[q] then
+                AS.have[q] = true
+                local x = AS.near[q]
+                Log(string.format("  %ss : %d lus%s", QN[q][1], D[q] or 0, x and string.format(", le plus proche sans être rentable : id %d niveau %d, HV %d, dez %d", x.id, x.lvl, x.min, x.de) or ""))
+            end
+        end
         for i = 1, math.min(5, #AS.queue) do
             local s = AS.queue[i]
             Log(string.format("  id %d niveau %d qualité %d : HV %d, dez %d", s.id, s.lvl, s.q, s.min, s.min + s.est))
@@ -3210,11 +3497,14 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         local s, list = AS.cur, {}
         local total = C_AuctionHouse.GetNumItemSearchResults(s.key) or 0
         if total == 0 and AS.state == "search" and s.tries == 1 then return end   -- réponse vide : second essai avant de conclure
+        local seen = {}
         for i = 1, total do
             local r = C_AuctionHouse.GetItemSearchResultInfo(s.key, i)
             local price = r and r.buyoutAmount
             if r and r.auctionID and price and price > 0 and (r.quantity or 1) == 1 and not r.containsOwnerItem and not r.containsAccountItem then
-                local no, need = TipCheck(nil, nil, r.itemLink)
+                local m = seen[r.itemLink or 0]
+                if not m then m = { TipCheck(nil, nil, r.itemLink) }; seen[r.itemLink or 0] = m end
+                local no, need = m[1], m[2]
                 local name, _, _, _, _, _, _, _, _, _, vend = C_Item.GetItemInfo(s.id)
                 local lvl
                 if r.itemLink then
@@ -3228,6 +3518,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         AS.lots[s.kid] = list
     end
     Tick = function()
+        AS.Bar()
         if AS.state == "filter" then
             if AS.lateAt and GetTime() < AS.lateAt then return end
             Filter()
@@ -3236,6 +3527,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         if not Scanning() and AS.state ~= "prep" then tick:SetScript("OnUpdate", nil); return end
         if GetTime() > AS.deadline then
             if AS.state == "prep" then Log("vérification sans réponse : " .. AS.cur.kid); ScanStop("done")
+            elseif AS.state == "mats" then Log("prix des compos : pas de réponse, prix connus gardés"); AS.Browse()
             elseif AS.state == "search" then NextKey() else ScanStop("idle", "l'hôtel des ventes ne répond pas, relance le scan.") end
             return
         end
@@ -3246,16 +3538,20 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             if AS.state == "search" and GetTime() > AS.deadline - 27 then NextKey() end   -- fiche introuvable après 3 s : objet suivant
             return
         end
-        AS.pending, AS.waiting, AS.deadline = nil, true, GetTime() + (AS.state == "browse" and 30 or AS.state == "prep" and 4 or 6)
+        AS.pending, AS.waiting, AS.deadline = nil, true, GetTime() + (AS.state == "browse" and 30 or AS.state == "mats" and 10 or AS.state == "prep" and 4 or 6)
         AS.own = true
         local ok, err = pcall(C_AuctionHouse[p.name], unpack(p))
         AS.own = false
         if not ok then Log("scan HV : " .. tostring(err)); ScanStop("idle", "scan refusé par le jeu (détail dans /ecm log).") end
     end
-    local function ScanStart()
+    -- add : complète le scan en mémoire avec les seules qualités qui manquent
+    local function ScanStart(add)
         if not Hooks.AHOpen() then Chat("ouvre l'hôtel des ventes d'abord."); return end
         if not (C_AuctionHouse and C_AuctionHouse.SendBrowseQuery and C_AuctionHouse.PlaceBid) then Chat("cet hôtel des ventes n'est pas pris en charge."); return end
         if state.deBuying or AS.state == "prep" then return end
+        add = add and next(AS.have) and true or false
+        local list = add and AS.Missing() or AS.On()
+        if #list == 0 then Chat("coche au moins une qualité : vert, bleu ou violet."); return end
         AS.loaded = nil
         if not AS.hooked and hooksecurefunc then   -- une autre recherche (Auctionator, fenêtre du jeu) remplace la nôtre
             AS.hooked = true
@@ -3270,12 +3566,34 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
                 end
             end
         end
-        AS.rows, AS.vals, AS.all, AS.late, AS.snap, AS.lots = {}, {}, {}, {}, {}, {}
-        AS.fi, AS.idx, AS.cur, AS.total, AS.lateAt, AS.time, AS.todo, AS.queue = 1, 0, nil, 0, nil, nil, 0, {}
+        AS.want = {}
+        for _, q in ipairs(list) do AS.want[q] = true end
+        AS.keep = add and AS.time or nil   -- l'âge affiché reste celui de la partie la plus ancienne
+        if not add then AS.snap, AS.lots, AS.near, AS.have = {}, {}, {}, {} end
+        AS.rows, AS.vals, AS.all, AS.late, AS.count = {}, {}, {}, {}, 0
+        AS.fi, AS.idx, AS.cur, AS.total, AS.lateAt, AS.todo, AS.queue = 1, 0, nil, 0, nil, 0, {}
+        if not add then AS.time = nil end
         AS.diag = { dear = 0, noval = 0, other = 0, late = 0 }
-        AS.state = "browse"
+        -- 1) les 24 composants, en une seule demande ; 2) toutes les armes et armures
+        local keys = {}
+        if DB.source ~= "TSM" and C_AuctionHouse.SearchForItemKeys and C_AuctionHouse.MakeItemKey then
+            AS.isMat = {}
+            for _, id in ipairs(MATS) do keys[#keys + 1] = C_AuctionHouse.MakeItemKey(id); AS.isMat[id] = true end
+        end
+        tick:SetScript("OnUpdate", Tick)
+        if #keys > 0 then
+            AS.state = "mats"
+            Ask("SearchForItemKeys", keys, {})
+            RefreshDez()
+        else AS.Browse() end
+    end
+    function AS.Browse()
+        AS.state, AS.b0 = "browse", GetTime()
         local f, F = {}, Enum.AuctionHouseFilter
-        if F and F.UncommonQuality and F.RareQuality then f = { F.UncommonQuality, F.RareQuality } end
+        for q = 2, 4 do
+            local id = AS.want[q] and F and F[QN[q][2] .. "Quality"]
+            if id then f[#f + 1] = id end
+        end
         Ask("SendBrowseQuery", { searchString = "", sorts = {}, filters = f, itemClassFilters = { { classID = 2 }, { classID = 4 } } })
         tick:SetScript("OnUpdate", Tick)
         RefreshDez()
@@ -3341,7 +3659,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
                 state.deSess = nil
                 if S.n > 0 then Chat(string.format("session dez terminée : %d achat%s, %s dépensés. Récupère les objets dans ta boîte aux lettres.", S.n, S.n > 1 and "s" or "", Money(S.spent))) end
             end
-            ScanStop(#AS.snap > 0 and "done" or "idle")   -- le scan reste en mémoire
+            ScanStop(next(AS.have) and "done" or "idle")   -- le scan reste en mémoire
         elseif b and (event == "PLAYER_MONEY" or event == "AUCTION_HOUSE_PURCHASE_COMPLETED") then
             if a1 == b.e.auc and event ~= "PLAYER_MONEY" or b.before - GetMoney() >= b.e.ah then BuyEnd(true) end
         elseif event == "PLAYER_MONEY" then
@@ -3364,11 +3682,23 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
                 if _G[g] and not (issecretvalue and issecretvalue(a2)) and a2 == _G[g] then BuyEnd(false, "« " .. b.e.name .. " » : achat impossible, annonce retirée de la liste."); break end
             end
         elseif event == "AUCTION_HOUSE_BROWSE_FAILURE" then
-            if AS.state == "browse" then ScanStop("idle", "le scan de l'HV a échoué, réessaie.") end
+            if AS.state == "mats" and AS.waiting then AS.Browse()
+            elseif AS.state == "browse" then ScanStop("idle", "le scan de l'HV a échoué, réessaie.") end
+        elseif AS.state == "mats" and AS.waiting and (event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" or event == "AUCTION_HOUSE_BROWSE_RESULTS_ADDED") then
+            local n, live = 0, {}
+            for _, r in ipairs(C_AuctionHouse.GetBrowseResults() or {}) do
+                local id = r.itemKey and r.itemKey.itemID
+                if id and AS.isMat[id] and r.minPrice and r.minPrice > 0 then n = n + 1; live[id] = { p = r.minPrice, t = GetTime() } end
+            end
+            if n == 0 and not C_AuctionHouse.HasFullBrowseResults() then Ask("RequestMoreBrowseResults"); return end
+            if n > 0 then Hooks.live = live; AS.matN = n end
+            Log(string.format("prix des compos relus : %d sur %d", n, #MATS))
+            AS.Browse()
         elseif AS.state == "browse" and AS.waiting and (event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" or event == "AUCTION_HOUSE_BROWSE_RESULTS_ADDED") then
             local res = C_AuctionHouse.GetBrowseResults() or {}
             AS.total = #res
             if C_AuctionHouse.HasFullBrowseResults() then
+                DB.deScanN[AS.Key()] = #res
                 AS.all, AS.state, AS.waiting, AS.lateEnd, AS.lateAt = {}, "filter", nil, GetTime() + 25, nil
                 for _, r in ipairs(res) do if r.itemKey then AS.all[#AS.all + 1] = r end end
             else Ask("RequestMoreBrowseResults") end
@@ -3431,7 +3761,8 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
     function BL.Arm()   -- début du sort : photo des sacs, pour reconnaître l'objet même si le dez est lancé à la main
         local c = state.deClick
         state.deClick = nil
-        BL.cur = { bags = BL.Bags(), n = BL.Counts(), e = c and GetTime() - c.t < 2 and c.e or nil }
+        SV.Beat()
+        BL.cur = { bon = SV.on, bags = BL.Bags(), n = BL.Counts(), e = c and GetTime() - c.t < 2 and c.e or nil }
     end
     -- Quel objet a disparu des sacs ?
     function BL.Item(P)
@@ -3457,9 +3788,20 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             while #l > 500 do table.remove(l, 1) end
         end
         b.dt, b.got, b.val = time(), got, BL.Value(got)
+        -- vert donnant poussière ou essence : quantité comparée à la normale, pour mesurer le Récupérateur
+        if P.e and P.e.q == 2 and #got == 1 then
+            local _, _, _, _, _, class = C_Item.GetItemInfoInstant(id)
+            for k, l in ipairs(Outcomes(class == 2, 2, P.e.lvl) or {}) do
+                if k < 3 and l[1] == got[1][1] then b.xr = got[1][2] / (l[2] / (l[3] / 100)); b.bon = P.bon or nil end
+            end
+        end
         local o = {}
         for _, g in ipairs(got) do o[#o + 1] = g[2] .. "x" .. g[1] end
         Log(string.format("bilan dez : %s, payé %s, reçu %s (%s), par %s", BL.Name(link), tostring(b.price), table.concat(o, " "), tostring(b.val), P.how or "?"))
+        if BL.slot then
+            local ok, err = pcall(BL.slot.Result, b, P)
+            if not ok then Log("casino : " .. tostring(err)); BL.slot.state = "idle" end
+        end
         RefreshDez()
     end
     -- Butin lu dans la fenêtre du jeu ; sinon (au bout de 2 s), par différence dans les sacs
@@ -3508,7 +3850,10 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             if not P or P.done then BL.Arm(); P = BL.cur end
             P.done = GetTime()
             C_Timer.After(0.5, function() BL.Check(P) end)
-        elseif P and not P.done then BL.cur = nil end   -- sort raté ou interrompu
+        else
+            if P and not P.done then BL.cur = nil end
+            if BL.slot and not (P and P.done) then BL.slot.Fail() end
+        end   -- sort raté ou interrompu
     end)
     -- Colonne de la liste -> champ de la ligne du bilan
     BL.KEY = { de = "paid", ah = "val", rate = "rate", vendor = "gain", gain = "sell" }
@@ -3605,30 +3950,30 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
     end
     function BL.Tip(r)
         local e, b = r.entry, r.entry.log
-        GameTooltip:SetOwner(r, "ANCHOR_BOTTOMRIGHT")
-        GameTooltip:AddLine("|c" .. QHex(e.q) .. e.name .. "|r")
-        if b.price then GameTooltip:AddDoubleLine("Acheté le " .. date("%d/%m à %H:%M", b.t), Money(b.price), 0.7, 0.7, 0.7, 1, 1, 1)
-        else GameTooltip:AddLine("Pas acheté avec l'addon : non compté dans le bénéfice.", 0.7, 0.7, 0.7, true) end
-        if b.de then GameTooltip:AddDoubleLine("Prévu en moyenne", Money(b.de), 0.7, 0.7, 0.7, 1, 1, 1) end
+        EtchebestCookMasterTip:SetOwner(r, "ANCHOR_BOTTOMRIGHT")
+        EtchebestCookMasterTip:AddLine("|c" .. QHex(e.q) .. e.name .. "|r")
+        if b.price then EtchebestCookMasterTip:AddDoubleLine("Acheté le " .. date("%d/%m à %H:%M", b.t), Money(b.price), 0.7, 0.7, 0.7, 1, 1, 1)
+        else EtchebestCookMasterTip:AddLine("Pas acheté avec l'addon : non compté dans le bénéfice.", 0.7, 0.7, 0.7, true) end
+        if b.de then EtchebestCookMasterTip:AddDoubleLine("Prévu en moyenne", Money(b.de), 0.7, 0.7, 0.7, 1, 1, 1) end
         if b.dt then
-            GameTooltip:AddLine("Désenchanté le " .. date("%d/%m à %H:%M", b.dt), AR())
-            for _, g in ipairs(b.got or {}) do GameTooltip:AddLine(g[2] .. " × " .. ItemName(g[1]), 1, 1, 1) end
-            if #(b.got or {}) == 0 then GameTooltip:AddLine("Le résultat n'a pas pu être lu.", 1, 0.7, 0.36, true)
-            elseif b.val then GameTooltip:AddDoubleLine("Valeur à l'HV ce jour-là, commission déduite", Money(b.val), 0.7, 0.7, 0.7, 1, 1, 1)
-            else GameTooltip:AddLine("Prix d'un composant inconnu : lance le scan des compos.", 1, 0.7, 0.36, true) end
+            EtchebestCookMasterTip:AddLine("Désenchanté le " .. date("%d/%m à %H:%M", b.dt), AR())
+            for _, g in ipairs(b.got or {}) do EtchebestCookMasterTip:AddLine(g[2] .. " × " .. ItemName(g[1]), 1, 1, 1) end
+            if #(b.got or {}) == 0 then EtchebestCookMasterTip:AddLine("Le résultat n'a pas pu être lu.", 1, 0.7, 0.36, true)
+            elseif b.val then EtchebestCookMasterTip:AddDoubleLine("Valeur à l'HV ce jour-là, commission déduite", Money(b.val), 0.7, 0.7, 0.7, 1, 1, 1)
+            else EtchebestCookMasterTip:AddLine("Prix d'un composant inconnu : lance le scan des compos.", 1, 0.7, 0.36, true) end
             for _, g in ipairs(b.got or {}) do
                 local m = BL.P[g[1]]
                 if m then
-                    GameTooltip:AddLine(" ")
-                    GameTooltip:AddDoubleLine("Vente conseil, l'unité : " .. ItemName(g[1]), "|c" .. m.col .. Money(m.sell) .. "|r", 1, 1, 1, 1, 1, 1)
-                    if not m.need then GameTooltip:AddLine("C'est le prix actuel à l'HV.", 0.7, 0.7, 0.7, true)
-                    elseif m.need <= m.market then GameTooltip:AddLine("C'est le prix actuel à l'HV. Tu rentres dans tes frais à partir de " .. Money(m.need) .. ".", 0.7, 0.7, 0.7, true)
-                    elseif m.sell == m.need then GameTooltip:AddLine("L'HV est à " .. Money(m.market) .. " : à ce prix tu perds un peu. Celui-ci rembourse tes achats, mais peut mettre plus de temps à partir.", 1, 0.7, 0.36, true)
-                    else GameTooltip:AddLine("Vente à perte : il faudrait " .. Money(m.need) .. " pour rembourser tes achats, trop loin du prix de l'HV.", 1, 0.5, 0.45, true) end
+                    EtchebestCookMasterTip:AddLine(" ")
+                    EtchebestCookMasterTip:AddDoubleLine("Vente conseil, l'unité : " .. ItemName(g[1]), "|c" .. m.col .. Money(m.sell) .. "|r", 1, 1, 1, 1, 1, 1)
+                    if not m.need then EtchebestCookMasterTip:AddLine("C'est le prix actuel à l'HV.", 0.7, 0.7, 0.7, true)
+                    elseif m.need <= m.market then EtchebestCookMasterTip:AddLine("C'est le prix actuel à l'HV. Tu rentres dans tes frais à partir de " .. Money(m.need) .. ".", 0.7, 0.7, 0.7, true)
+                    elseif m.sell == m.need then EtchebestCookMasterTip:AddLine("L'HV est à " .. Money(m.market) .. " : à ce prix tu perds un peu. Celui-ci rembourse tes achats, mais peut mettre plus de temps à partir.", 1, 0.7, 0.36, true)
+                    else EtchebestCookMasterTip:AddLine("Vente à perte : il faudrait " .. Money(m.need) .. " pour rembourser tes achats, trop loin du prix de l'HV.", 1, 0.5, 0.45, true) end
                 end
             end
-        else GameTooltip:AddLine("Pas encore désenchanté. Si tu l'as vendu ou gardé, retire la ligne avec ×.", 1, 0.7, 0.36, true) end
-        GameTooltip:Show()
+        else EtchebestCookMasterTip:AddLine("Pas encore désenchanté. Si tu l'as vendu ou gardé, retire la ligne avec ×.", 1, 0.7, 0.36, true) end
+        EtchebestCookMasterTip:Show()
     end
     Hooks.DezBilan = BL
 
@@ -3636,11 +3981,13 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         local e, why = b.entry, nil
         b:SetAttribute("type", nil)
         b.fired = false
-        if not e or e.verdict ~= "de" then return end
+        -- « Casino libre » : tout ce qui peut se désenchanter, jamais un objet d'ensemble ni un violet
+        local free = b.free and e and e.q < 4 and (e.verdict == "ah" or e.verdict == "vendor" or e.verdict == "missing" or e.verdict == "unknown")
+        if not e or e.verdict ~= "de" and not free then return end
         local now = GetTime()
         if InCombatLockdown() then why = "impossible en combat."
         elseif now < (state.deLock or 0) or (UnitCastingInfo and UnitCastingInfo("player")) then return   -- double clic ou sort en cours
-        elseif e.q >= 4 then why = "les objets épiques ne se désenchantent pas depuis cette liste, par sécurité."
+        elseif e.q >= 4 and not BL.Open(e.id, e.link) then why = "par sécurité, seuls les violets achetés avec « Acheter » se désenchantent d'ici."
         elseif not ((IsPlayerSpell and IsPlayerSpell(DE_SPELL)) or (IsSpellKnown and IsSpellKnown(DE_SPELL))) then why = "tu ne connais pas le sort Désenchanter."
         else
             local ci = C_Container.GetContainerItemInfo(e.bag, e.slot)
@@ -3688,35 +4035,35 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         local e = r.entry
         if e and e.log then BL.Tip(r); return end
         if not e or not e.lots then return end
-        GameTooltip:SetOwner(r, "ANCHOR_BOTTOMRIGHT")
-        GameTooltip:AddLine("|c" .. QHex(e.q) .. e.name .. "|r")
-        GameTooltip:AddLine("Ce que le désenchantement peut donner", AR())
-        if #e.lots == 0 then GameTooltip:AddLine("Résultat inconnu pour ce niveau d'objet (" .. tostring(e.lvl) .. ").", 1, 0.7, 0.36, true) end
-        if e.guess then GameTooltip:AddLine("Estimation : pas de statistiques sûres pour ce type d'objet.", 1, 0.7, 0.36, true) end
+        EtchebestCookMasterTip:SetOwner(r, "ANCHOR_BOTTOMRIGHT")
+        EtchebestCookMasterTip:AddLine("|c" .. QHex(e.q) .. e.name .. "|r")
+        EtchebestCookMasterTip:AddLine("Ce que le désenchantement peut donner", AR())
+        if #e.lots == 0 then EtchebestCookMasterTip:AddLine("Résultat inconnu pour ce niveau d'objet (" .. tostring(e.lvl) .. ").", 1, 0.7, 0.36, true) end
+        if e.guess then EtchebestCookMasterTip:AddLine("Estimation : pas de statistiques sûres pour ce type d'objet.", 1, 0.7, 0.36, true) end
         for _, l in ipairs(e.lots) do
-            GameTooltip:AddDoubleLine(string.format("%s %%  %s", (string.format("%.1f", l[3]):gsub("%.0$", "")), ItemName(l[1])),
+            EtchebestCookMasterTip:AddDoubleLine(string.format("%s %%  %s", (string.format("%.1f", l[3]):gsub("%.0$", "")), ItemName(l[1])),
                 l[2] == 0 and "trop rare, non compté" or l.price and (Money(l.price) .. "/u") or "prix introuvable", 1, 1, 1, 0.8, 0.8, 0.8)
         end
-        if e.de then GameTooltip:AddDoubleLine("En moyenne, commission déduite", Money(e.de), 0.7, 0.7, 0.7, 1, 1, 1) end
+        if e.de then EtchebestCookMasterTip:AddDoubleLine("En moyenne, commission déduite", Money(e.de), 0.7, 0.7, 0.7, 1, 1, 1) end
         local paid = not e.auc and BL.Open(e.id, e.link)
-        if paid then GameTooltip:AddDoubleLine("Tu l'as payé", Money(paid.price), 0.7, 0.7, 0.7, 1, 1, 1) end
-        GameTooltip:AddLine(" ")
+        if paid then EtchebestCookMasterTip:AddDoubleLine("Tu l'as payé", Money(paid.price), 0.7, 0.7, 0.7, 1, 1, 1) end
+        EtchebestCookMasterTip:AddLine(" ")
         if e.auc then
-            GameTooltip:AddDoubleLine("Prix de l'annonce", Money(e.ah), 0.7, 0.7, 0.7, 1, 1, 1)
-            GameTooltip:AddLine("Le dez peut donner moins que cette moyenne.", 1, 0.7, 0.36, true)
-        elseif e.bound then GameTooltip:AddLine("Objet lié : invendable à l'hôtel des ventes.", 0.7, 0.7, 0.7, true)
-        elseif not e.ah then GameTooltip:AddLine("Aucun prix connu à l'hôtel des ventes.", 0.7, 0.7, 0.7, true)
-        elseif not state.deKnown then GameTooltip:AddLine("Ventes par jour inconnues (données TSM absentes) : l'HV est comptée quand même.", 0.7, 0.7, 0.7, true)
+            EtchebestCookMasterTip:AddDoubleLine("Prix de l'annonce", Money(e.ah), 0.7, 0.7, 0.7, 1, 1, 1)
+            EtchebestCookMasterTip:AddLine("Le dez peut donner moins que cette moyenne.", 1, 0.7, 0.36, true)
+        elseif e.bound then EtchebestCookMasterTip:AddLine("Objet lié : invendable à l'hôtel des ventes.", 0.7, 0.7, 0.7, true)
+        elseif not e.ah then EtchebestCookMasterTip:AddLine("Aucun prix connu à l'hôtel des ventes.", 0.7, 0.7, 0.7, true)
+        elseif not state.deKnown then EtchebestCookMasterTip:AddLine("Ventes par jour inconnues (données TSM absentes) : l'HV est comptée quand même.", 0.7, 0.7, 0.7, true)
         elseif not e.ahOK then
-            GameTooltip:AddLine(string.format("HV non comptée : %s. Minimum demandé : %s par jour.",
+            EtchebestCookMasterTip:AddLine(string.format("HV non comptée : %s. Minimum demandé : %s par jour.",
                 e.rate and (e.rate < 0.05 and "presque aucune vente" or Num(e.rate) .. " vendu(s) par jour") or "aucune vente connue dans la région", Num(DB.deMinSold or 1)), 1, 0.5, 0.45, true)
-        else GameTooltip:AddLine("Se vend correctement : " .. Num(e.rate) .. " par jour (moyenne régionale TSM).", 0.4, 0.9, 0.5, true) end
-        if e.verdict == "set" then GameTooltip:AddLine("Fait partie d'un ensemble d'équipement : protégé, impossible à dez d'ici.", 1, 0.7, 0.36, true)
-        elseif e.verdict == "ah" then GameTooltip:AddLine("Pas conseillé à dez : la vente à l'HV rapporte plus.", 1, 0.7, 0.36, true)
-        elseif e.verdict == "vendor" then GameTooltip:AddLine("Pas conseillé à dez : le marchand paie plus.", 1, 0.7, 0.36, true)
-        elseif e.verdict == "missing" then GameTooltip:AddLine("Il manque le prix d'un composant : lance « Scanner ».", 1, 0.7, 0.36, true) end
-        if e.need then GameTooltip:AddLine("Enchantement " .. e.need .. " requis.", 1, 0.5, 0.45) end
-        GameTooltip:Show()
+        else EtchebestCookMasterTip:AddLine("Se vend correctement : " .. Num(e.rate) .. " par jour (moyenne régionale TSM).", 0.4, 0.9, 0.5, true) end
+        if e.verdict == "set" then EtchebestCookMasterTip:AddLine("Fait partie d'un ensemble d'équipement : protégé, impossible à dez d'ici.", 1, 0.7, 0.36, true)
+        elseif e.verdict == "ah" then EtchebestCookMasterTip:AddLine("Pas conseillé à dez : la vente à l'HV rapporte plus.", 1, 0.7, 0.36, true)
+        elseif e.verdict == "vendor" then EtchebestCookMasterTip:AddLine("Pas conseillé à dez : le marchand paie plus.", 1, 0.7, 0.36, true)
+        elseif e.verdict == "missing" then EtchebestCookMasterTip:AddLine("Il manque le prix d'un composant : lance « Scanner ».", 1, 0.7, 0.36, true) end
+        if e.need then EtchebestCookMasterTip:AddLine("Enchantement " .. e.need .. " requis.", 1, 0.5, 0.45) end
+        EtchebestCookMasterTip:Show()
     end
 
     local function DRow(i)
@@ -3724,19 +4071,16 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         if r then return r end
         r = CreateFrame("Button", nil, dv.content)
         r:SetHeight(ROWH)
-        r:SetPoint("TOPLEFT", dv.content, "TOPLEFT", 0, -(i - 1) * ROWH)
-        r:SetPoint("TOPRIGHT", dv.content, "TOPRIGHT", 0, -(i - 1) * ROWH)
         r.bg = r:CreateTexture(nil, "BACKGROUND"); r.bg:SetAllPoints()
-        r.bg:SetColorTexture(1, 1, 1, i % 2 == 0 and 0.03 or 0)
         r.hl = r:CreateTexture(nil, "BACKGROUND", nil, 1); r.hl:SetAllPoints(); r.hl:SetColorTexture(1, 1, 1, 0.06); r.hl:SetAlpha(0)
         r.aCur, r.aTarget = 0, 0
         r.aApply = function(self, t) self.hl:SetAlpha(t) end
-        r.icon = r:CreateTexture(nil, "ARTWORK"); r.icon:SetSize(24, 24); r.icon:SetPoint("LEFT", 10, 0); r.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-        r.name = Label(r, 11, C.text, "LEFT"); r.name:SetWordWrap(false)
-        r.name:SetPoint("LEFT", 44, 0); r.name:SetPoint("RIGHT", r, "RIGHT", -NAME_R, 0)
+        r.icon = r:CreateTexture(nil, "ARTWORK"); r.icon:SetSize(21, 21); r.icon:SetPoint("LEFT", 13, 0); r.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        r.name = Label(r, 13, C.text, "LEFT"); r.name:SetWordWrap(false)
+        r.name:SetPoint("LEFT", 47, 0); r.name:SetPoint("RIGHT", r, "RIGHT", -NAME_R, 0)
         r.f = {}
         for _, c in ipairs(COLD) do
-            local fs = Label(r, 11, C.text, "RIGHT")
+            local fs = Label(r, 13, C.text, "RIGHT")
             fs:SetPoint("RIGHT", r, "RIGHT", -c[3], 0); fs:SetWidth(c[4]); fs:SetWordWrap(false)
             r.f[c[1]] = fs
         end
@@ -3751,7 +4095,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             self.text:SetTextColor(v[1], v[2], v[3], 1)
         end
         r.act = b
-        r.got = Label(r, 11, C.text, "CENTER"); r.got:SetPoint("RIGHT", -30, 0); r.got:SetWidth(114); r.got:SetWordWrap(false)
+        r.got = Label(r, 13, C.text, "CENTER"); r.got:SetPoint("RIGHT", -30, 0); r.got:SetWidth(114); r.got:SetWordWrap(false)
         local x = CreateFrame("Button", nil, r)
         x:SetSize(20, 20); x:SetPoint("RIGHT", -6, 0)
         x.t = Label(x, 15, C.muted, "CENTER"); x.t:SetPoint("CENTER"); x.t:SetText("×")
@@ -3759,15 +4103,15 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         x.aApply = function(self, t) self.t:SetTextColor(Mix(C.muted, { 1, 0.55, 0.5, 1 }, t)) end
         x:SetScript("OnEnter", function(self)
             AnimTo(self, 1)
-            GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+            EtchebestCookMasterTip:SetOwner(self, "ANCHOR_LEFT")
             if r.entry and r.entry.log then
-                GameTooltip:AddLine("Retirer cette ligne du bilan", 1, 1, 1)
-                GameTooltip:AddLine("Définitif : elle ne comptera plus dans les totaux.", 0.75, 0.75, 0.75, true); GameTooltip:Show(); return
+                EtchebestCookMasterTip:AddLine("Retirer cette ligne du bilan", 1, 1, 1)
+                EtchebestCookMasterTip:AddLine("Définitif : elle ne comptera plus dans les totaux.", 0.75, 0.75, 0.75, true); EtchebestCookMasterTip:Show(); return
             end
-            GameTooltip:AddLine("Ignorer cet objet", 1, 1, 1)
-            GameTooltip:AddLine("Tous les exemplaires seront cachés. Pour le remettre : bouton « Ignorés ».", 0.75, 0.75, 0.75, true); GameTooltip:Show()
+            EtchebestCookMasterTip:AddLine("Ignorer cet objet", 1, 1, 1)
+            EtchebestCookMasterTip:AddLine("Tous les exemplaires seront cachés. Pour le remettre : bouton « Ignorés ».", 0.75, 0.75, 0.75, true); EtchebestCookMasterTip:Show()
         end)
-        x:SetScript("OnLeave", function(self) AnimTo(self, 0); GameTooltip:Hide() end)
+        x:SetScript("OnLeave", function(self) AnimTo(self, 0); EtchebestCookMasterTip:Hide() end)
         x:SetScript("OnClick", function()
             local e = r.entry
             if e and e.log then
@@ -3781,7 +4125,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         r.x = x
         r:SetScript("OnEnter", function(self) AnimTo(self, 1); RowTip(self); if self.entry and self.entry.auc then HoverPrep() end end)
         b:HookScript("OnEnter", function(self) if self.entry and self.entry.auc then HoverPrep() end end)
-        r:SetScript("OnLeave", function(self) AnimTo(self, 0); GameTooltip:Hide() end)
+        r:SetScript("OnLeave", function(self) AnimTo(self, 0); EtchebestCookMasterTip:Hide() end)
         r:SetScript("OnClick", function(self)
             if not self.entry then return end
             if IsShiftKeyDown() then LinkItem(self.entry.id) elseif not self.entry.log then Search(self.entry) end
@@ -3792,78 +4136,716 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
 
     local function Grey(t) return "|cff8b919c" .. t .. "|r" end
 
-    RefreshDez = function()
-        if not dv or not frame:IsShown() or DB.tab ~= "de" then return end
-        NormalizeSource()
-        dv.tsm:SetShown(HasTSM()); dv.auc:SetShown(HasAuc())
-        dv.tsm:SetActive(DB.source == "TSM"); dv.auc:SetActive(DB.source ~= "TSM")
-        dv.scan:SetAlpha(Hooks.AHOpen() and 1 or 0.5)   -- estompé tant que l'hôtel des ventes est fermé
-        for q = 2, 4 do dv["q" .. q]:SetChecked(DB["deQ" .. q]) end
-        dv.only:SetChecked(DB.deOnly)
-        if not dv.rate:HasFocus() then dv.rate:SetText(Num(DB.deMinSold or 1)) end
-        local nIgn = 0
-        for _ in pairs(DB.deIgnore) do nIgn = nIgn + 1 end
-        local buy, log = dv.view == "buy", dv.view == "log"
-        local S = state.deSess
-        local ignView = dv.ignView and not buy and not log
-        dv.vBag:SetActive(not buy and not log); dv.vBuy:SetActive(buy); dv.vLog:SetActive(log)
-        for _, w in ipairs(dv.bagUI) do w:SetShown(not buy and not log) end
-        for _, w in ipairs(dv.logUI) do w:SetShown(log) end
-        for _, w in ipairs({ dv.q2, dv.q3, dv.scan }) do w:SetShown(not log) end
-        if log then
-            dv.tsm:Hide(); dv.auc:Hide()
-            for _, b in ipairs(dv.logUI) do b:SetActive(b.per == dv.per) end
+    -----------------------------------------------------------------
+    -- Vue « Casino » : une machine à sous qui montre le vrai résultat du désenchantement
+    -----------------------------------------------------------------
+    -- L'addon n'invente rien : les rouleaux tournent pendant le sort, puis s'arrêtent sur ce que le jeu a donné.
+    local SL = { state = "idle", hist = {}, sum = 0, n = 0, wins = 0, reels = {}, bulbs = {}, sb = {}, coins = {}, H = 76, V = 18 }
+    BL.slot = SL
+    local TIERS = {
+        lose = { "Perdu", { 0.97, 0.44, 0.44 }, 1, 0 }, even = { "Remboursé", { 0.93, 0.94, 0.95 }, 2, 0 }, small = { "Petit gain", { 0.93, 0.94, 0.95 }, 2, 0 },
+        win = { "Gagné !", { 0.29, 0.87, 0.50 }, 3, 14 }, big = { "Gros gain !", { 1, 0.81, 0.29 }, 3, 40 }, jack = { "JACKPOT !", { 1, 0.81, 0.29 }, 3, 90 },
+    }
+    function SL.Play(name)
+        local v = DB.slotVol or 5
+        if v <= 0 or not (SL.f and SL.f:IsVisible()) then return end
+        -- le jeu ne laisse pas régler le volume d'un son : chacun existe en 5 niveaux
+        local ok, _, h = pcall(PlaySoundFile, MEDIA .. "sl_" .. name .. (v < 5 and "_" .. v or "") .. ".ogg", "SFX")
+        return ok and h or nil
+    end
+    function SL.Tier(k, v, base, free)
+        if k == 20725 then return "jack" end
+        -- objet non acheté : comparé à ce qu'il aurait rapporté à la vente
+        if free and v and base and base > 0 then return v <= base and "lose" or v < base * 1.1 and "small" or v < base * 2 and "win" or "big" end
+        if free then return "win" end
+        if not v or not base or base <= 0 then return "even" end
+        return v < base * 0.95 and "lose" or v < base * 1.1 and "even" or v < base * 2 and "win" or "big"
+    end
+    -- Objets proposés : les rentables ; avec « Casino libre », tout ce qui peut se désenchanter.
+    -- Jamais les ensembles, les violets, les ignorés, ni ce qui demande plus d'Enchantement
+    function SL.Items()
+        ScanBags()
+        local out = {}
+        for _, e in ipairs(state.deAll or {}) do
+            if e.q < 4 and (e.verdict == "de" or DB.slotFree and e.verdict ~= "set" and e.verdict ~= "rank") then out[#out + 1] = e end
         end
-        dv.info:SetPoint("RIGHT", dv, "TOPRIGHT", log and 0 or -200, -42)
-        for _, w in ipairs(dv.buyUI) do w:SetShown(buy) end
-        dv.warn:SetShown(buy and not S)
-        dv.fin:SetShown(buy and S and true or false)
-        if buy then
-            for eb, v in pairs({ [dv.margin] = DB.deMargin or 20, [dv.maxP] = DB.deMaxPrice or 5, [dv.budget] = DB.deBudget or 20 }) do
-                if not eb:HasFocus() then eb:SetText(Num(v)) end
-            end
-            dv.scan.text:SetText(Scanning() and "Arrêter le scan" or #AS.snap == 0 and "Scanner l'HV"
-                or AS.todo > 0 and string.format("Vérifier la suite (%d)", AS.todo) or "Rescanner l'HV")
-            dv.scan:SetAlpha(S and Hooks.AHOpen() and 1 or 0.5)
+        SortList(out)
+        return out
+    end
+    function SL.Mat(r, c)
+        local id = r.seq[c]
+        if not id then
+            repeat id = MATS[math.random(#MATS)] until id ~= r.seq[c - 1] and id ~= r.seq[c + 1]
+            r.seq[c] = id; r.seq[c - 12] = nil
         end
-        dv.ign:SetActive(ignView)
-        dv.ign.text:SetText(ignView and "Retour" or string.format("Ignorés (%d)", nIgn))
-        local list
-        if ignView then
-            list = {}
-            for id, link in pairs(DB.deIgnore) do
-                local name, _, q = C_Item.GetItemInfo(id)
-                local _, _, _, _, icon = C_Item.GetItemInfoInstant(id)
-                list[#list + 1] = { id = id, link = link, name = name or ItemName(id), q = q or 1, icon = icon, verdict = "back" }
+        return id
+    end
+    function SL.Icon(id)
+        local _, _, _, _, icon = C_Item.GetItemInfoInstant(id)
+        return icon or 134400
+    end
+    function SL.Draw(r)
+        local b = math.floor(r.p)
+        for c = b - 1, b + 2 do
+            local t = r.t[c % 4 + 1]
+            if t.c ~= c or t.id ~= SL.Mat(r, c) then t.c, t.id = c, SL.Mat(r, c); t:SetTexture(SL.Icon(t.id)) end
+            t:SetPoint("CENTER", r.f, "CENTER", 0, (c - r.p) * SL.H)
+            local z, al = 55, 1
+            if r.mark and c == r.target then
+                if r.mark == "dim" then al = 0.3 else z = 55 + 12 * math.abs(math.sin(math.min(SL.since or 9, 1.5) * 2 * math.pi)) end
             end
-            table.sort(list, function(a, b) return a.name < b.name end)
-        elseif buy then
-            list = {}
-            if S and AS.state ~= "browse" and AS.state ~= "filter" then
-                BuildRows()
-                for _, e in ipairs(AS.rows) do list[#list + 1] = e end
-            end
-            SortList(list)
-        elseif log then list = BL.List()
-        else list = ScanBags() end
-        -- la liste a changé sous la souris : court délai avant d'accepter un nouveau clic
-        local sig = {}
-        for _, e in ipairs(list) do sig[#sig + 1] = (e.bag or "") .. ":" .. (e.slot or "") .. ":" .. (e.auc or e.id) end
-        sig = table.concat(sig, ",")
-        if sig ~= dv.sig then dv.sig = sig; state.deLock = math.max(state.deLock or 0, GetTime() + 0.6) end
+            t:SetSize(z, z); t:SetAlpha(al)
+        end
+    end
+    function SL.Glow(r, on) for _, t in ipairs(r.hot) do t:SetShown(on) end end
 
-        if not ignView and not buy and not log then
-            local nm, k = {}, 0
-            for _, e in ipairs(state.deAll or {}) do if not e.bound and not nm[e.name] then nm[e.name] = true; k = k + 1 end end
-            dv.scan.text:SetText(string.format("Scanner compos + objets (%d)", dv.scanN + k))
+    -- Ampoules : défilent au repos et pendant le tour, clignotent quand on gagne, s'éteignent quand on perd (jamais plus de 3 éclats par seconde)
+    function SL.Bulbs(force)
+        local fx, now = SL.fx, GetTime()
+        local mode = (SL.state ~= "idle") and "spin" or fx or "idle"
+        local rate = mode == "spin" and 5 or mode == "idle" and 2 or 2.5
+        local ph = math.floor(now * rate)
+        if not force and SL.ph == ph and SL.mode == mode then return end
+        SL.ph, SL.mode = ph, mode
+        for j = 1, #SL.bulbs + #SL.sb do
+            local i = j > #SL.bulbs and j - #SL.bulbs or j
+            local t = j > #SL.bulbs and SL.sb[i] or SL.bulbs[i]
+            local on, r, g, b = (i - ph) % 3 == 0, 1, 0.83, 0.42
+            if SV.on then r, g, b = 0.45, 0.68, 1 end
+            if mode == "lose" then on = false
+            elseif mode == "win" or mode == "big" or mode == "jack" then
+                on = (i + ph) % 2 == 0
+                if mode == "win" then r, g, b = 0.49, 1, 0.66
+                elseif mode == "jack" then
+                    if i % 3 == 0 then r, g, b = 1, 0.42, 0.84 elseif i % 3 == 1 then r, g, b = 0.42, 0.89, 1 end
+                end
+            end
+            if on then PaintTex(t, r, g, b, 1) else PaintTex(t, 0.55, 0.36, 0.14, 0.45) end
         end
-        local n, total = 0, 0
-        for i, e in ipairs(list) do
-            local r = DRow(i)
+    end
+    function SL.Frame()   -- couleur du cadre de la machine
+        if SL.bon ~= SV.on then   -- mode BONUS : enseigne et machine passent au bleu arcanique
+            SL.bon = SV.on
+            SL.neon:SetText(SV.on and "B O N U S" or "C A S I N O")
+            SL.neon:SetTextColor(SV.on and 0.86 or 1, SV.on and 0.93 or 0.91, SV.on and 1 or 0.80, 1)
+            PaintTex(SL.neonG, SV.on and 0.30 or 1, SV.on and 0.45 or 0.45, SV.on and 1 or 0.14, SV.on and 0.95 or 0.7)
+            for _, w in ipairs({ SL.cab, SL.mar }) do w:SetBackdropColor(SV.on and 0.10 or 0.27, SV.on and 0.09 or 0.06, SV.on and 0.30 or 0.10, 1) end
+        end
+        local fx = SL.state == "idle" and SL.fx or nil
+        local c = fx == "win" and TIERS.win[2] or (fx == "big" or fx == "jack") and TIERS.big[2] or fx == "lose" and { 0.36, 0.33, 0.32 } or SV.on and { 0.45, 0.62, 1 } or C.accent
+        SL.cab:SetBackdropBorderColor(c[1], c[2], c[3], 1); SL.mar:SetBackdropBorderColor(c[1], c[2], c[3], 1)
+        for _, t in ipairs(SL.line) do t:SetColorTexture(c[1], c[2], c[3], fx and 1 or 0.45) end
+        local ray = fx == "jack" and 0.42 or fx == "big" and 0.24 or 0
+        PaintTex(SL.ray, 1, 0.81, 0.29, ray); SL.ray:SetShown(ray > 0)
+        local halo = fx == "jack" and 0.55 or fx == "big" and 0.4 or fx == "win" and 0.3 or 0
+        local h = fx == "jack" and { 0.78, 0.49, 1 } or c
+        PaintTex(SL.halo, h[1], h[2], h[3], halo)
+    end
+    function SL.Coins(n)
+        for i = 1, n do
+            local c = SL.coins[i]
+            if not c then
+                c = { t = SL.top:CreateTexture(nil, "OVERLAY") }
+                c.t:SetTexture(MEDIA .. "sl_coin.tga"); c.t:SetSize(15, 15); SL.coins[i] = c
+            end
+            local a = math.random() * 2 * math.pi
+            c.x, c.y, c.vx, c.vy = 0, 0, math.cos(a) * (60 + math.random() * 200), 120 + math.random() * 260
+            c.life, c.wait = 1.4 + math.random() * 0.7, n > 20 and math.random() * 0.9 or 0
+            c.t:Hide()
+        end
+    end
+    function SL.StepCoins(dt)
+        for _, c in ipairs(SL.coins) do
+            if c.life then
+                if c.wait > 0 then c.wait = c.wait - dt
+                else
+                    c.life = c.life - dt
+                    if c.life <= 0 then c.life = nil; c.t:Hide()
+                    else
+                        c.vy = c.vy - 620 * dt; c.x, c.y = c.x + c.vx * dt, c.y + c.vy * dt
+                        c.t:SetPoint("CENTER", SL.cab, "CENTER", c.x, c.y); c.t:SetAlpha(math.min(1, c.life * 2)); c.t:Show()
+                    end
+                end
+            end
+        end
+    end
+
+    function SL.Idle()   -- arrête tout sans résultat
+        for i, r in ipairs(SL.reels) do r.mode, r.mark, r.target = nil, nil, nil; r.p = math.floor(r.p + 0.5); SL.Glow(r, false); SL.Draw(r) end
+        SL.state = "idle"
+    end
+    -- Valeur de l'objet : prix payé, sinon la meilleure vente possible (HV si l'objet se vend vraiment, ou marchand), nette elle aussi
+    function SL.Base(e, paid)   -- paid : prix payé, ou false si l'objet n'a pas été acheté ; par défaut celui du tour en cours
+        if paid == nil then paid = SL.paid end
+        local ah, npc = e.ahOK and e.ah or 0, e.vendor or 0
+        local base = paid or math.max(ah, npc)
+        return base, paid and "paid" or base <= 0 and "none" or ah >= npc and "ah" or "npc"
+    end
+    -- Case finale de chaque rouleau : k sur les rouleaux gagnants, autre chose ailleurs
+    function SL.Layout(k, tier)
+        local same = TIERS[tier][3]
+        local at = same == 1 and { false, true, false } or same == 2 and { true, true, false } or { true, true, true }
+        local used, ids = { [k] = true, [20725] = true }, {}
+        for i = 1, 3 do
+            local id = k
+            if not at[i] then repeat id = MATS[math.random(#MATS)] until not used[id]; used[id] = true end
+            ids[i] = id
+        end
+        return at, ids, same
+    end
+    -- Le résultat n'est connu qu'à la fin du sort. Pendant le sort, les deux premiers rouleaux s'arrêtent déjà
+    -- sur le tirage le plus probable ; si le jeu donne autre chose, ils repartent.
+    function SL.Guess(e)
+        SL.guess, SL.three = nil, false
+        local best
+        for _, l in ipairs(e.lots or {}) do if not best or l[3] > best[3] then best = l end end
+        if not best then return end
+        local q = math.max(1, math.floor(best[2] / math.max(0.01, best[3] / 100) + 0.5))   -- quantité quand ce lot tombe
+        local p = GetAHPrice(best[1], "sell")
+        local tier = SL.Tier(best[1], p and Net(p * q), (SL.Base(e)), not SL.paid)
+        local _, ids, same = SL.Layout(best[1], tier)
+        SL.guess, SL.three = ids, same == 3
+    end
+    function SL.Start(e)
+        local b = BL.Open(e.id, e.link)
+        SL.e, SL.paid, SL.since, SL.fx, SL.res, SL.t0 = e, b and b.price or nil, nil, nil, nil, GetTime()
+        SL.c0, SL.c1, SL.k, SL.hold = nil, nil, 0, nil
+        SL.state = "wait"
+        for _, c in ipairs(SL.coins) do c.life = nil; c.t:Hide() end
+        for _, r in ipairs(SL.reels) do r.mode, r.mark, r.target = "run", nil, nil end
+        if SL.snd and StopSound then pcall(StopSound, SL.snd) end
+        SL.snd = nil
+        SL.Play("lever")
+        SL.Guess(e)
+        SL.Refresh()
+    end
+    -- Le jeu a donné le résultat (appelé par le bilan)
+    function SL.Result(b, P)
+        if SL.state ~= "wait" or not SL.e or b.id ~= SL.e.id then return end
+        local got = b.got or {}
+        if #got == 0 then SL.Idle(); SL.res = { "Résultat non lu", { 1, 0.7, 0.36 }, "Le Bilan garde quand même une trace de ce dez." }; return end
+        local k, q, best = got[1][1], got[1][2], -1
+        for _, g in ipairs(got) do
+            local v = (GetAHPrice(g[1], "sell") or 0) * g[2] + (g[1] == 20725 and 1e9 or 0)
+            if v > best then k, q, best = g[1], g[2], v end
+        end
+        local base, from = SL.Base(SL.e)
+        local tier = SL.Tier(k, b.val, base, not SL.paid)
+        SL.out = { k = k, q = q, got = got, val = b.val, tier = tier, gain = b.val and b.val - base or nil,
+            base = base, from = from }
+        SL.state, SL.t1 = "show", GetTime()
+        local at, ids, same = SL.Layout(k, tier)
+        local again = 0
+        for i, r in ipairs(SL.reels) do
+            local ok = i < 3 and r.mode ~= "run" and r.target and (at[i] and r.final == k or not at[i] and r.final ~= k)
+            r.hit = at[i]
+            if not ok then
+                if r.mode ~= "run" then again = again + 1; r.mode = "run"; SL.Play("lever") end   -- mauvaise prévision : ce rouleau repart
+                r.final, r.go = ids[i], again * 0.4 + (i == 3 and 0.05 or 0)
+                r.far = i == 3 and same == 3 and (again > 0 and 13 or 6) or 4
+            end
+        end
+        SL.three = same == 3
+        if again > 0 then SL.Glow(SL.reels[3], false) end
+        if DB.animations == false or not SL.f:IsVisible() then SL.Finish() end
+    end
+    function SL.Aim(r)   -- commence à freiner vers la case finale
+        r.p0, r.target = r.p, math.ceil(r.p) + r.far
+        r.seq[r.target] = r.final
+        if r.seq[r.target - 1] == r.final then r.seq[r.target - 1] = nil end
+        r.time, r.el, r.mode = 3 * (r.target - r.p0) / SL.V, 0, "stop"
+    end
+    function SL.Finish()   -- dernière image : résultat affiché, compté, bouton rendu
+        local o = SL.out
+        if SL.state ~= "show" or not o then return end
+        for _, r in ipairs(SL.reels) do
+            if r.mode == "run" then SL.Aim(r) end
+            r.p, r.mode, r.mark = r.target, nil, r.hit and "hit" or "dim"
+            SL.Glow(r, false)
+        end
+        SL.state, SL.fx, SL.since, SL.out = "idle", o.tier, 0, nil
+        local T, names = TIERS[o.tier], {}
+        for _, g in ipairs(o.got) do names[#names + 1] = g[2] .. " × " .. ItemName(g[1]) end
+        SL.res = { T[1] .. (o.gain and ("  " .. (o.gain > 0 and "+" or "") .. Money(o.gain)) or ""), T[2],
+            table.concat(names, ", ") .. (o.val and string.format(" : %s à l'HV, %s après commission", Money(o.val / (1 - AHCut())), Money(o.val)) or " : prix inconnu"),
+            o.from == "paid" and SL.e.name .. " payé " .. Money(o.base) or o.from == "ah" and string.format("%s : %s à l'HV, %s après commission", SL.e.name, Money(o.base / (1 - AHCut())), Money(o.base))
+                or o.from == "npc" and SL.e.name .. " : " .. Money(o.base) .. " chez le marchand" or SL.e.name .. " : invendable, tout est gagné" }
+        SL.n = SL.n + 1
+        if o.gain then SL.sum = SL.sum + o.gain; if o.gain > 0 then SL.wins = SL.wins + 1 end end
+        table.insert(SL.hist, 1, { q = o.q, k = o.k, gain = o.gain, e = SL.e, text = table.concat(names, ", ") }); SL.hist[6] = nil
+        SL.won, SL.hold = o.k, 2.6   -- la ligne gagnante reste allumée un instant dans « Ce que tu peux gagner »
+        SL.last = SL.e
+        SL.snd = SL.Play(o.tier == "small" and "even" or o.tier)
+        if DB.animations ~= false and SL.f:IsVisible() then SL.Coins(T[4]) end
+        for _, r in ipairs(SL.reels) do SL.Draw(r) end
+        SL.Refresh()
+    end
+    function SL.Fail()
+        if SL.state ~= "wait" then return end
+        SL.Idle()
+        SL.res = { "Interrompu", { 0.93, 0.94, 0.95 }, "Rien n'a été désenchanté." }
+        SL.Refresh()
+    end
+    function SL.Salv()   -- barre du Récupérateur, relue chaque seconde
+        local t, c, ready = SV.Status()
+        SL.rb:SetShown(t and true or false)
+        local off = t and 1 or 0
+        if SL.off ~= off then SL.off = off; SL.Rows() end
+        if not t then return end
+        local left, wait = SV.Left(), SV.Wait()
+        local show = ready and SL.state == "idle" and true or false
+        SL.rt:SetText(SV.on and (left and "BONUS : environ " .. SV.Room(left) .. " dez" or "BONUS arcanique") or left and "Posé : rapproche-toi" or ready and "Récupérateur prêt" or wait > 0 and "Récupérateur" or "Récupérateur : va dehors")
+        SL.rv:SetText(left and SV.Clock(left) or SV.on and "actif" or wait > 0 and (wait >= 60 and math.ceil(wait / 60) .. " min" or math.ceil(wait) .. " s") or "")
+        SL.put:SetShown(show)
+        local k = left and left / SV.LAST or SV.on and 1 or wait > 0 and 1 - math.min(1, wait / 3600) or 0
+        SL.rf:SetWidth(math.max(1, k * 227)); SL.rf:SetShown(k > 0)
+        if SV.on then PaintTex(SL.rf, 0.25, 0.41, 0.85, 1) elseif left then PaintTex(SL.rf, 0.55, 0.35, 0.12, 1) else PaintTex(SL.rf, 0.24, 0.27, 0.31, 1) end
+        local g = ready and not SV.on
+        SL.rb:SetBackdropColor(g and 0.10 or 0.09, g and 0.21 or 0.11, g and 0.15 or 0.17, 1)
+    end
+    function SL.Rows()   -- cache les blocs qui dépasseraient en bas quand la fenêtre est petite
+        local h = (SL.host:GetHeight() or 0) - (SL.off == 1 and 36 or 0)
+        SL.pay:SetShown(h >= 268); SL.hsF:SetShown(h >= 360); SL.nxF:SetShown(h >= 432)
+    end
+    -- Montant court pour les petites cases : une seule unité
+    function SL.Short(v)
+        local a = math.abs(v)
+        local t = a >= 99950 and math.floor(a / 10000 + 0.5) .. COIN_G or a >= 9950 and (string.format("%.1f", a / 10000):gsub("%.0$", ""):gsub("%.", ",")) .. COIN_G
+            or a >= 100 and math.floor(a / 100 + 0.5) .. COIN_S or math.floor(a + 0.5) .. COIN_C
+        return (v > 0 and "|cff5fe08f+" or v < 0 and "|cffff7b7b-" or "|cffeef0f2") .. t .. "|r"
+    end
+    function SL.Gain(v) return (v > 0 and "|cff5fe08f+" or v < 0 and "|cffff7b7b" or "|cffeef0f2") .. Money(v) .. "|r" end
+    -- « Ce que tu peux gagner » : chaque résultat possible de l'objet, sa chance, et ce qu'il rapporterait
+    function SL.Pay(e, paid, won)
+        SL.payH:SetText(won and "TU AS REÇU" or "CE QUE TU PEUX GAGNER")
+        local lots = {}
+        for _, l in ipairs(e and e.lots or {}) do lots[#lots + 1] = l end
+        table.sort(lots, function(a, b) if a[3] ~= b[3] then return a[3] > b[3] end return a[1] < b[1] end)
+        local base = e and SL.Base(e, paid or false) or 0
+        local h, known = won and SL.hist[1], false
+        for _, l in ipairs(lots) do if l[1] == won then known = true end end
+        if won and h and not known then table.insert(lots, 1, { won, 1, 0 }) end   -- résultat hors de la table : montré quand même
+        for i, r in ipairs(SL.pr) do
+            local l = lots[i]
+            r:SetShown(l and true or i == 1)
+            r.icon:SetShown(l and true or false); r.edge:SetShown(l and true or false)
+            if l then
+                local pct = l[3]
+                local q = l[2] == 0 and 1 or l[2] / math.max(0.0001, pct / 100)
+                local v = GetAHPrice(l[1], "sell")
+                local kind = pct >= 50 and 1 or pct >= 10 and 2 or 3
+                local hit = won == l[1]
+                r.icon:SetTexture(SL.Icon(l[1]))
+                r.name:SetText(ItemName(l[1]))
+                r.sub:SetText((string.format("%.1f", pct):gsub("%.0$", ""):gsub("%.", ",")) .. " %  ·  " ..
+                    (math.abs(q - 1) < 0.05 and "1" or "environ " .. (string.format("%.1f", q):gsub("%.0$", ""):gsub("%.", ","))))
+                r.val:SetText(v and SL.Gain(Net(v * q) - base) or "|cffadb5c2?|r")
+                if hit and h then r.sub:SetText("reçu : " .. h.q); r.val:SetText(h.gain and SL.Gain(h.gain) or "|cffadb5c2?|r") end
+                if hit and h and (h.gain or 0) < 0 then r:SetBackdropColor(0.30, 0.10, 0.12, 1); r:SetBackdropBorderColor(0.97, 0.44, 0.44, 1)
+                elseif hit then r:SetBackdropColor(0.13, 0.38, 0.23, 1); r:SetBackdropBorderColor(0.49, 1, 0.66, 1)
+                else
+                    if kind == 1 then r:SetBackdropColor(0.15, 0.17, 0.19, 1) elseif kind == 2 then r:SetBackdropColor(0.18, 0.165, 0.27, 1) else r:SetBackdropColor(0.40, 0.27, 0.08, 1) end
+                    if kind == 3 then r:SetBackdropBorderColor(0.72, 0.51, 0.17, 1) else r:SetBackdropBorderColor(0.25, 0.27, 0.31, 1) end
+                end
+                r:SetAlpha(won and not hit and 0.45 or 1)
+            elseif i == 1 then
+                r.name:SetText(e and "Résultat inconnu" or "Aucun objet"); r.sub:SetText(e and "pour ce niveau d'objet" or "à désenchanter"); r.val:SetText("")
+                r:SetBackdropColor(0.15, 0.17, 0.19, 1); r:SetBackdropBorderColor(0.25, 0.27, 0.31, 1); r:SetAlpha(1)
+            end
+        end
+    end
+    function SL.Side(list)   -- remplit la colonne de droite
+        local s = SL.sum
+        SetFontSafe(SL.total, math.abs(s) >= 1000000 and 21 or 28, "")
+        SL.total:SetText(SL.n == 0 and "À toi !" or (s > 0 and "+" or "") .. Money(s))
+        if s < 0 then SL.total:SetTextColor(1, 0.48, 0.48, 1); PaintTex(SL.totG, 1, 0.2, 0.2, 0.28)
+        else SL.total:SetTextColor(1, 0.84, 0.42, 1); PaintTex(SL.totG, 1, 0.55, 0.16, 0.34) end
+        SL.count:SetText(SL.n == 0 and "gain de la session" or string.format("%d dez, %d gagnant%s", SL.n, SL.wins, SL.wins > 1 and "s" or ""))
+        local e = list[1]
+        if SL.state ~= "idle" then SL.Pay(SL.e, SL.paid)
+        elseif SL.hold and SL.e then SL.Pay(SL.e, SL.paid, SL.won)
+        else local o = e and BL.Open(e.id, e.link); SL.Pay(e, o and o.price) end
+        for i, t in ipairs(SL.hs) do
+            local h = SL.hist[i]
+            t.h = h; t:SetShown(h and true or false)
+            if h then
+                local g = h.gain or 0
+                t.icon:SetTexture(SL.Icon(h.k))
+                if g > 0 then t.edge:SetColorTexture(0.25, 0.81, 0.47, 1) elseif g < 0 then t.edge:SetColorTexture(0.88, 0.35, 0.35, 1) else t.edge:SetColorTexture(0.45, 0.48, 0.53, 1) end
+                t.val:SetText(h.gain and SL.Short(h.gain) or "|cffadb5c2?|r")
+            end
+        end
+        SL.hs0:SetShown(#SL.hist == 0)
+        for i, t in ipairs(SL.nx) do
+            local x = list[i + 1]
+            t.entry = x; t:SetShown(x and true or false)
+            if x then
+                t.icon:SetTexture(x.icon)
+                if x.q == 3 then t.edge:SetColorTexture(0.18, 0.53, 0.90, 1) else t.edge:SetColorTexture(0.12, 0.77, 0.05, 1) end
+            end
+        end
+        SL.more:SetText(#list <= 1 and "" or #list > 5 and "+ " .. #list - 5 or ""); SL.nx0:SetShown(#list <= 1)
+    end
+    function SL.Tick(dt)
+        if GetTime() - (SL.sv or 0) > 0.5 then SL.sv = GetTime(); SL.Salv(); if SL.bon ~= SV.on then SL.Refresh() end end
+        dt = math.min(dt, 0.1)
+        SL.Cast()
+        SL.Bulbs()
+        SL.StepCoins(dt)
+        if SL.ray:IsShown() and SL.ray.SetRotation then SL.ang = (SL.ang or 0) + dt * 0.45; SL.ray:SetRotation(SL.ang) end
+        local now = GetTime()
+        if SL.state == "idle" then
+            if SL.hold then
+                SL.hold = SL.hold - dt
+                if SL.hold <= 0 then SL.hold = nil; SL.Side(SL.list or {}) end
+            end
+            if SL.since and SL.since < 1.6 then
+                SL.since = SL.since + dt
+                for _, r in ipairs(SL.reels) do SL.Draw(r) end
+            end
+            return
+        end
+        if SL.state == "wait" and (now - SL.t0 > 15 or now - SL.t0 > 2 and not BL.cur and not (UnitCastingInfo and UnitCastingInfo("player"))) then SL.Fail(); return end
+        if SL.state == "wait" and SL.guess then
+            local k = SL.k or 0
+            for i = 1, 2 do
+                local r = SL.reels[i]
+                if r.mode == "run" and k >= (i == 1 and 0.2 or 0.45) then r.final, r.far = SL.guess[i], 4; SL.Aim(r) end
+            end
+        end
+        local moving = false
+        for i, r in ipairs(SL.reels) do
+            local was = math.floor(r.p + 0.5)
+            if r.mode == "run" then
+                r.p = r.p + SL.V * dt; moving = true
+                if SL.state == "show" and now - SL.t1 >= r.go then SL.Aim(r) end
+            elseif r.mode == "stop" then
+                r.el = r.el + dt
+                local u = math.min(1, r.el / r.time)
+                r.p = r.p0 + (r.target - r.p0) * (1 - (1 - u) ^ 3)
+                if u >= 0.97 then
+                    r.p, r.mode = r.target, nil
+                    SL.Glow(r, false)
+                    local three = SL.three
+                    SL.Play((three or SL.state == "show" and r.hit and SL.reels[1].hit) and "stop" .. i or "stop")
+                    if i == 2 and three and SL.reels[3].mode then SL.Glow(SL.reels[3], true); SL.Play("rise") end
+                else moving = true end
+            end
+            if math.floor(r.p + 0.5) ~= was and now - (SL.tk or 0) > 0.055 then SL.tk = now; SL.Play("tick") end
+            SL.Draw(r)
+        end
+        if not moving and SL.state == "show" then SL.Finish() end
+    end
+
+    -- Le bouton « Lancer » sert de barre de sort : il se remplit pendant le désenchantement
+    function SL.Cast()
+        local b = SL.go
+        if SL.state ~= "wait" then
+            if b.casting then b.casting = false; b.fill:Hide(); b.spark:Hide(); b:SetActive(true) end
+            return
+        end
+        if not b.casting then b.casting = true; b:SetBackdropColor(unpack(C.panel)); b.fill:Show(); b.spark:Show() end
+        local t0, t1 = SL.t0, SL.t0 + 3
+        if UnitCastingInfo then
+            local _, _, _, a, z = UnitCastingInfo("player")
+            if type(a) == "number" and type(z) == "number" and not (issecretvalue and (issecretvalue(a) or issecretvalue(z))) then SL.c0, SL.c1 = a / 1000, z / 1000 end
+        end
+        if SL.c0 and SL.c1 > SL.c0 then t0, t1 = SL.c0, SL.c1 end
+        local now = GetTime()
+        local k = math.max(0, math.min(1, (now - t0) / (t1 - t0)))
+        SL.k = k
+        b.fill:SetWidth(math.max(1, k * 552)); b.spark:SetPoint("CENTER", b, "LEFT", 4 + k * 552, 0)
+        b.text:SetText(k < 1 and string.format("Désenchantement  %s s", (string.format("%.1f", t1 - now):gsub("%.", ","))) or "Résultat...")
+    end
+    function SL.Pre(b)
+        b.skip = nil
+        if SL.state == "idle" then b.free = DB.slotFree; PreDez(b); return end
+        b:SetAttribute("type", nil); b.fired = false
+        b.skip = SL.state == "show"
+    end
+    function SL.Post(b)
+        local fired, e = b.fired, b.entry
+        if b.skip then
+            b.skip = nil
+            SL.Finish()
+            state.deLock = GetTime() + 0.5   -- un double clic ne doit pas lancer l'objet suivant
+            return
+        end
+        if SL.state ~= "idle" then b:SetAttribute("type", nil); return end
+        PostDez(b)
+        if fired and e then SL.Start(e) end
+    end
+    function SL.Fit()   -- la machine s'adapte à la taille de la fenêtre
+        local w, h = SL.left:GetWidth() or 0, SL.left:GetHeight() or 0
+        local s = math.min(w / 560, h / 428, 1.3)
+        SL.small:SetShown(s < 0.5); SL.m:SetShown(s >= 0.5)
+        SL.m:SetScale(math.max(0.5, s))
+        SL.Rows()
+    end
+    function SL.Refresh()
+        if not SL.f then return end
+        SL.Salv(); SL.Frame(); SL.Bulbs(true)
+        local list = SL.state == "idle" and SL.Items() or SL.list or {}
+        SL.list = list
+        local b, nxt = SL.go, list[1]
+        if SL.state == "idle" then
+            if b.entry and nxt and (b.entry.link ~= nxt.link or b.entry.bag ~= nxt.bag or b.entry.slot ~= nxt.slot) then
+                state.deLock = math.max(state.deLock or 0, GetTime() + 0.5)
+            end
+            b.entry = nxt
+        end
+        b.text:SetText(SL.state == "wait" and "Désenchantement..." or SL.state == "show" and "Passer l'animation" or nxt and "Lancer : " .. nxt.name or DB.slotFree and "Aucun objet à désenchanter" or "Aucun objet rentable à désenchanter")
+        b:SetAlpha(not nxt and SL.state == "idle" and 0.5 or 1)
+        SL.Cast()
+        local e = SL.state ~= "idle" and SL.e or nxt
+        SL.ign:SetShown(SL.state == "idle" and e and true or false)
+        if e then
+            local paid = SL.paid
+            if SL.state == "idle" then local o = BL.Open(e.id, e.link); paid = o and o.price end
+            SL.item:SetText("|T" .. tostring(e.icon) .. ":18:18:0:0:64:64:5:59:5:59|t  |c" .. QHex(e.q) .. e.name .. "|r   |cff8b919c" ..
+                (paid and "payé " .. Money(paid) or "dez moyen " .. Money(e.de)) .. "|r" ..
+                (SL.state == "idle" and (e.verdict == "ah" or e.verdict == "vendor") and e.gain and "   |cffffb35cvendu : " .. Money(e.de - e.gain) .. "|r" or ""))
+            SL.ign:SetPoint("LEFT", SL.item, "CENTER", math.min(275, (SL.item:GetStringWidth() or 0) / 2) + 5, 0)
+        else SL.item:SetText("") end
+        local R = SL.state == "idle" and SL.res
+        SL.r1:SetText(R and R[1] or ""); SL.r2:SetText(R and R[3] or ""); SL.r3:SetText(R and R[4] or "")
+        if R then SL.r1:SetTextColor(R[2][1], R[2][2], R[2][3], 1) end
+        SL.Side(list)
+        dv.info:SetText(DB.slotFree and string.format("%d objet%s, rentable%s ou non", #list, #list > 1 and "s" or "", #list > 1 and "s" or "")
+            or string.format("%d objet%s rentable%s à dez", #list, #list > 1 and "s" or "", #list > 1 and "s" or ""))
+    end
+    function SL.Tile(parent, x, y)   -- case carrée : icône dans un cadre de couleur
+        local t = CreateFrame("Frame", nil, parent); t:SetSize(38, 38); t:SetPoint("TOPLEFT", x, -y); t:EnableMouse(true)
+        t.edge = t:CreateTexture(nil, "BACKGROUND"); t.edge:SetAllPoints(); t.edge:SetColorTexture(0.29, 0.31, 0.34, 1)
+        t.icon = t:CreateTexture(nil, "ARTWORK"); t.icon:SetPoint("TOPLEFT", 2, -2); t.icon:SetPoint("BOTTOMRIGHT", -2, 2); t.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        t:SetScript("OnLeave", function() EtchebestCookMasterTip:Hide() end)
+        t:Hide()
+        return t
+    end
+    function SL.BuildSide(f)   -- colonne de droite : écran du gain, table des gains, derniers tirages, à suivre, Récupérateur
+        local side = CreateFrame("Frame", nil, f); side:SetPoint("TOPRIGHT"); side:SetPoint("BOTTOMRIGHT"); side:SetWidth(233); SL.host = side
+        local GOLD = { 1, 0.84, 0.54, 1 }
+        local function Block(y, h, title)
+            local b = CreateFrame("Frame", nil, side); b:SetPoint("TOPLEFT", 0, -y); b:SetSize(233, h)
+            b.title = Label(b, 11, GOLD, "LEFT"); b.title:SetPoint("TOPLEFT"); b.title:SetText(title)
+            return b
+        end
+        -- écran du gain, entouré d'ampoules comme la machine
+        local mar = CreateFrame("Frame", nil, side, "BackdropTemplate"); mar:SetSize(233, 97); mar:SetPoint("TOPLEFT"); SL.mar = mar
+        Skin(mar, { 0.27, 0.06, 0.10, 1 }, { 0.54, 0.23, 0.21, 1 })
+        local scr = mar:CreateTexture(nil, "ARTWORK"); scr:SetColorTexture(0.045, 0.05, 0.062, 1); scr:SetPoint("TOPLEFT", 15, -15); scr:SetPoint("BOTTOMRIGHT", -15, 15)
+        SL.totG = mar:CreateTexture(nil, "ARTWORK", nil, 1); SL.totG:SetTexture(MEDIA .. "sl_halo.tga"); SL.totG:SetPoint("TOPLEFT", 15, -15); SL.totG:SetPoint("BOTTOMRIGHT", -15, 15)
+        SL.total = Label(mar, 28, GOLD, "CENTER"); SL.total:SetPoint("CENTER", 0, 9)
+        SL.count = Label(mar, 11, C.chalk, "CENTER"); SL.count:SetPoint("CENTER", 0, -18)
+        local function Bulb(x, y)
+            local t = mar:CreateTexture(nil, "OVERLAY"); t:SetTexture(MEDIA .. "sl_bulb.tga"); t:SetSize(19, 19); t:SetPoint("CENTER", mar, "TOPLEFT", x, -y)
+            SL.sb[#SL.sb + 1] = t
+        end
+        for i = 0, 10 do Bulb(8 + 21.7 * i, 8) end
+        for i = 1, 3 do Bulb(225, 8 + 20.25 * i) end
+        for i = 10, 0, -1 do Bulb(8 + 21.7 * i, 89) end
+        for i = 3, 1, -1 do Bulb(8, 8 + 20.25 * i) end
+        -- table des gains
+        local pay = Block(115, 150, ""); SL.pay, SL.payH, SL.pr = pay, pay.title, {}
+        for i = 1, 3 do
+            local r = CreateFrame("Frame", nil, pay, "BackdropTemplate"); r:SetSize(233, 40); r:SetPoint("TOPLEFT", 0, -20 - (i - 1) * 44)
+            Skin(r, { 0.15, 0.17, 0.19, 1 }, { 0.25, 0.27, 0.31, 1 })
+            r.edge = r:CreateTexture(nil, "ARTWORK"); r.edge:SetColorTexture(0.29, 0.31, 0.34, 1); r.edge:SetSize(30, 30); r.edge:SetPoint("LEFT", 5, 0)
+            r.icon = r:CreateTexture(nil, "ARTWORK", nil, 1); r.icon:SetSize(28, 28); r.icon:SetPoint("CENTER", r.edge); r.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+            r.val = Label(r, 12, C.text, "RIGHT"); r.val:SetPoint("RIGHT", -8, 0)
+            r.name = Label(r, 12, C.text, "LEFT"); r.name:SetWordWrap(false); r.name:SetPoint("TOPLEFT", 42, -7); r.name:SetPoint("RIGHT", r.val, "LEFT", -5, 0)
+            r.sub = Label(r, 10, { 0.80, 0.82, 0.86, 1 }, "LEFT"); r.sub:SetPoint("TOPLEFT", 42, -23)
+            SL.pr[i] = r
+        end
+        -- derniers tirages et objets suivants
+        SL.hsF, SL.nxF, SL.hs, SL.nx = Block(284, 76, "DERNIERS TIRAGES"), Block(374, 58, "À SUIVRE"), {}, {}
+        for i = 1, 5 do
+            local t = SL.Tile(SL.hsF, (i - 1) * 48.75, 20)
+            t.val = Label(t, 11, C.text, "CENTER"); t.val:SetPoint("TOP", t, "BOTTOM", 0, -4)
+            t:SetScript("OnEnter", function(self)
+                local h, T = self.h, EtchebestCookMasterTip
+                if not h then return end
+                T:SetOwner(self, "ANCHOR_LEFT"); T:AddLine("|c" .. QHex(h.e.q) .. h.e.name .. "|r"); T:AddLine(h.text, 1, 1, 1, true)
+                if h.gain then T:AddDoubleLine(h.gain < 0 and "Perdu" or "Gagné", SL.Gain(h.gain), 0.7, 0.7, 0.7, 1, 1, 1) end
+                T:Show()
+            end)
+            SL.hs[i] = t
+        end
+        for i = 1, 4 do
+            SL.nx[i] = SL.Tile(SL.nxF, (i - 1) * 48.75, 20)
+            SL.nx[i]:SetScript("OnEnter", RowTip)
+        end
+        SL.hs0 = Label(SL.hsF, 11, C.muted, "LEFT"); SL.hs0:SetPoint("TOPLEFT", 0, -23); SL.hs0:SetText("Aucun pour l'instant")
+        SL.nx0 = Label(SL.nxF, 11, C.muted, "LEFT"); SL.nx0:SetPoint("TOPLEFT", 0, -23); SL.nx0:SetText("Aucun autre objet")
+        SL.more = Label(SL.nxF, 12, C.chalk, "CENTER"); SL.more:SetPoint("CENTER", SL.nxF, "TOPLEFT", 214, -39)
+        -- Récupérateur arcanique : une barre en bas
+        local rb = CreateFrame("Frame", nil, side, "BackdropTemplate"); rb:SetSize(233, 29); rb:SetPoint("BOTTOMLEFT"); rb:EnableMouse(true); rb:Hide(); SL.rb = rb
+        Skin(rb, { 0.09, 0.11, 0.17, 1 }, { 0.25, 0.27, 0.31, 1 })
+        SL.rf = rb:CreateTexture(nil, "ARTWORK"); SL.rf:SetTexture(FLAT); SL.rf:SetPoint("LEFT", 3, 0); SL.rf:SetSize(1, 23)
+        SL.rt = Label(rb, 12, C.text, "LEFT"); SL.rt:SetPoint("LEFT", 10, 0); SL.rt:SetWordWrap(false)
+        SL.rv = Label(rb, 12, C.text, "RIGHT"); SL.rv:SetPoint("RIGHT", -10, 0)
+        local put = FlatButton(rb, 55, 21, "Poser", "InsecureActionButtonTemplate"); put:SetPoint("RIGHT", -4, 0); put:Hide(); SL.put = put
+        put:RegisterForClicks("LeftButtonUp"); put:SetAttribute("useOnKeyDown", false)
+        put:SetAttribute("type", "item"); put:SetAttribute("item", "item:" .. SV.ITEM); put:SetActive(true)
+        rb:SetScript("OnEnter", function(self)
+            local T = EtchebestCookMasterTip
+            T:SetOwner(self, "ANCHOR_LEFT"); T:AddLine(SV.Name(), 1, 1, 1)
+            T:AddLine("Pendant 15 minutes, les objets verts donnent en moyenne une demi-compo de plus. Chiffre relevé par des joueurs, pas par Blizzard. Aucun effet connu sur les bleus et les violets.", 0.8, 0.8, 0.8, true)
+            T:AddLine("À poser dehors, hors combat, à côté d'un feu de camp.", 0.8, 0.8, 0.8, true)
+            local st = SV.Status(); if st then T:AddLine(st, 0.55, 0.72, 1, true) end
+            local left = SV.Left()
+            if left or not SV.on then
+                T:AddDoubleLine(left and "Dez possibles avant la fin" or "Dez possibles en 15 minutes", "environ " .. SV.Room(left or SV.LAST), 0.8, 0.8, 0.8, 1, 1, 1)
+                T:AddDoubleLine("Verts dans tes sacs", tostring(SV.Greens()), 0.8, 0.8, 0.8, 0.12, 1, 0)
+                T:AddDoubleLine("Ton rythme", (string.format("%.1f", DB.dezPace or 5):gsub("%.", ",")) .. " s par dez", 0.8, 0.8, 0.8, 1, 1, 1)
+            else T:AddLine("Posé par un autre joueur : temps restant inconnu, impossible d'estimer le nombre de dez.", 1, 0.7, 0.36, true) end
+            local a, x = SV.Stats(true); local b, y = SV.Stats(false)
+            if a + b > 0 then
+                T:AddLine(" "); T:AddLine("Tes verts, par rapport à la normale", AR())
+                T:AddDoubleLine("Avec : " .. a .. " dez", a > 0 and string.format("%+d %%", x) or "—", 1, 1, 1, 1, 1, 1)
+                T:AddDoubleLine("Sans : " .. b .. " dez", b > 0 and string.format("%+d %%", y) or "—", 1, 1, 1, 1, 1, 1)
+                if a < 30 then T:AddLine("Attends au moins 30 dez avec pour en tirer une conclusion.", 0.6, 0.6, 0.6, true) end
+            end
+            T:Show()
+        end)
+        rb:SetScript("OnLeave", function() EtchebestCookMasterTip:Hide() end)
+    end
+    function SL.Build()
+        local f = CreateFrame("Frame", nil, dv)
+        f:SetPoint("TOPLEFT", 13, -78); f:SetPoint("BOTTOMRIGHT", -26, 38); f:Hide()
+        SL.f = f
+        local left = CreateFrame("Frame", nil, f); left:SetPoint("TOPLEFT"); left:SetPoint("BOTTOMRIGHT", -254, 0); SL.left = left
+        SL.small = Label(f, 12, C.muted, "CENTER"); SL.small:SetPoint("CENTER", left, "CENTER"); SL.small:SetText("Agrandis un peu la fenêtre pour voir la machine."); SL.small:Hide()
+        local m = CreateFrame("Frame", nil, left); m:SetSize(560, 428); m:SetPoint("CENTER"); SL.m = m
+        SL.item = Label(m, 13, C.text, "CENTER"); SL.item:SetPoint("TOP", 0, -2); SL.item:SetWidth(550); SL.item:SetWordWrap(false)
+        local x = CreateFrame("Button", nil, m); x:SetSize(21, 21); x:Hide(); SL.ign = x
+        x.t = Label(x, 16, C.muted, "CENTER"); x.t:SetPoint("CENTER"); x.t:SetText("×")
+        x.aCur, x.aTarget = 0, 0
+        x.aApply = function(self, t) self.t:SetTextColor(Mix(C.muted, { 1, 0.55, 0.5, 1 }, t)) end
+        x:SetScript("OnEnter", function(self)
+            AnimTo(self, 1)
+            EtchebestCookMasterTip:SetOwner(self, "ANCHOR_RIGHT"); EtchebestCookMasterTip:AddLine("Ignorer cet objet", 1, 1, 1)
+            EtchebestCookMasterTip:AddLine("Il ne sera plus proposé. Pour le remettre : « Mes sacs », bouton « Ignorés ».", 0.75, 0.75, 0.75, true); EtchebestCookMasterTip:Show()
+        end)
+        x:SetScript("OnLeave", function(self) AnimTo(self, 0); EtchebestCookMasterTip:Hide() end)
+        x:SetScript("OnClick", function()
+            local e = SL.go.entry
+            if SL.state ~= "idle" or not e then return end
+            DB.deIgnore[e.id] = e.link
+            EtchebestCookMasterTip:Hide()
+            SL.Refresh()
+        end)
+        SL.halo = m:CreateTexture(nil, "BACKGROUND", nil, -3); SL.halo:SetTexture(MEDIA .. "sl_halo.tga"); SL.halo:SetPoint("CENTER", 0, 26); SL.halo:SetSize(760, 440); SL.halo:SetTexCoord(0.02, 0.98, 0.02, 0.98); SL.halo:SetAlpha(0)
+        local ng = m:CreateTexture(nil, "BACKGROUND", nil, -2); ng:SetTexture(MEDIA .. "sl_halo.tga"); ng:SetPoint("TOP", 0, -6); ng:SetSize(380, 80)
+        PaintTex(ng, 1, 0.45, 0.14, 0.7)
+        local neon = Label(m, 28, { 1, 0.91, 0.80, 1 }, "CENTER"); SL.neon, SL.neonG, SL.bon = neon, ng, false; neon:SetPoint("TOP", 0, -26); neon:SetText("C A S I N O")
+        -- machine
+        local cab = CreateFrame("Frame", nil, m, "BackdropTemplate"); cab:SetSize(560, 250); cab:SetPoint("TOP", 0, -66); SL.cab = cab
+        Skin(cab, { 0.27, 0.06, 0.10, 1 }, C.accent, "s")
+        local rf = CreateFrame("Frame", nil, cab); rf:SetPoint("TOPLEFT", 3, -3); rf:SetPoint("BOTTOMRIGHT", -3, 3); if rf.SetClipsChildren then rf:SetClipsChildren(true) end
+        SL.ray = rf:CreateTexture(nil, "BACKGROUND", nil, 3); SL.ray:SetTexture(MEDIA .. "sl_ray.tga"); SL.ray:SetSize(760, 760); SL.ray:SetPoint("CENTER"); SL.ray:Hide()
+        local bf = CreateFrame("Frame", nil, cab); bf:SetAllPoints(); bf:SetFrameLevel(rf:GetFrameLevel() + 1)
+        local function Bulb(x, y)
+            local t = bf:CreateTexture(nil, "ARTWORK"); t:SetTexture(MEDIA .. "sl_bulb.tga"); t:SetSize(30, 30); t:SetPoint("CENTER", cab, "TOPLEFT", x, -y)
+            SL.bulbs[#SL.bulbs + 1] = t
+        end
+        for i = 0, 12 do Bulb(13 + 534 * i / 12, 13) end
+        for i = 1, 5 do Bulb(547, 13 + 224 * i / 6) end
+        for i = 12, 0, -1 do Bulb(13 + 534 * i / 12, 237) end
+        for i = 5, 1, -1 do Bulb(13, 13 + 224 * i / 6) end
+        for i = 1, 3 do
+            local r = { seq = {}, p = i * 5, t = {}, hot = {} }
+            local w = CreateFrame("Frame", nil, cab); w:SetSize(164, 198); w:SetPoint("TOPLEFT", 26 + (i - 1) * 172, -26); w:SetFrameLevel(bf:GetFrameLevel() + 1)
+            if w.SetClipsChildren then w:SetClipsChildren(true) end
+            r.f = w
+            local bg = w:CreateTexture(nil, "BACKGROUND"); bg:SetAllPoints(); bg:SetColorTexture(0.125, 0.137, 0.155, 1)
+            for k = 1, 4 do r.t[k] = w:CreateTexture(nil, "ARTWORK"); r.t[k]:SetSize(55, 55); r.t[k]:SetTexCoord(0.08, 0.92, 0.08, 0.92) end
+            local sh = w:CreateTexture(nil, "OVERLAY"); sh:SetTexture(MEDIA .. "sl_shade.tga"); sh:SetAllPoints()
+            for k, a in ipairs({ { "TOPLEFT", "TOPRIGHT" }, { "BOTTOMLEFT", "BOTTOMRIGHT" }, { "TOPLEFT", "BOTTOMLEFT" }, { "TOPRIGHT", "BOTTOMRIGHT" } }) do
+                local t = w:CreateTexture(nil, "OVERLAY", nil, 2); t:SetColorTexture(1, 0.81, 0.29, 1); t:SetPoint(a[1]); t:SetPoint(a[2]); if k < 3 then t:SetHeight(3) else t:SetWidth(3) end
+                t:Hide(); r.hot[k] = t
+            end
+            SL.reels[i] = r
+        end
+        local top = CreateFrame("Frame", nil, m); top:SetAllPoints(); top:SetFrameLevel(bf:GetFrameLevel() + 6); SL.top = top
+        SL.line = {}
+        for k, a in ipairs({ { "TOPLEFT", 22, -85, "TOPRIGHT", -22, -85 }, { "TOPLEFT", 22, -163, "TOPRIGHT", -22, -163 }, { "TOPLEFT", 22, -85, "TOPLEFT", 22, -165 }, { "TOPRIGHT", -22, -85, "TOPRIGHT", -22, -165 } }) do
+            local t = top:CreateTexture(nil, "ARTWORK")
+            if k < 3 then t:SetPoint("TOPLEFT", cab, a[1], a[2], a[3]); t:SetPoint("TOPRIGHT", cab, a[4], a[5], a[6]); t:SetHeight(2)
+            else t:SetPoint("TOP", cab, a[1], a[2], a[3]); t:SetPoint("BOTTOM", cab, a[4], a[5], a[6]); t:SetWidth(2) end
+            SL.line[k] = t
+        end
+        SL.r1 = Label(m, 21, C.text, "CENTER"); SL.r1:SetPoint("TOP", 0, -321)
+        SL.r2 = Label(m, 11, C.chalk, "CENTER"); SL.r2:SetPoint("TOP", 0, -347); SL.r2:SetWidth(550); SL.r2:SetWordWrap(false)
+        SL.r3 = Label(m, 11, C.muted, "CENTER"); SL.r3:SetPoint("TOP", 0, -362); SL.r3:SetWidth(550); SL.r3:SetWordWrap(false)
+        local go = FlatButton(m, 560, 42, "", "InsecureActionButtonTemplate"); go:SetPoint("TOP", 0, -382); SetFontSafe(go.text, 16)
+        go:RegisterForClicks("LeftButtonUp"); go:SetAttribute("useOnKeyDown", false); go:SetFrameLevel(bf:GetFrameLevel() + 3)
+        go:SetScript("PreClick", SL.Pre); go:SetScript("PostClick", SL.Post); go:SetActive(true)
+        go:HookScript("OnEnter", function(self) if SL.state == "idle" and self.entry then RowTip(self) end end)
+        go:HookScript("OnLeave", function() EtchebestCookMasterTip:Hide() end)
+        go.fill = go:CreateTexture(nil, "BACKGROUND", nil, 2); go.fill:SetTexture(FLAT); go.fill:SetPoint("LEFT", 4, 0); go.fill:SetSize(1, 34); go.fill:Hide()
+        local function Paint() local c = Hooks.Fill(go); PaintTex(go.fill, c[1], c[2], c[3], 0.85) end
+        Paint(); OnAccent(Paint)
+        go.spark = go:CreateTexture(nil, "ARTWORK"); go.spark:SetTexture(MEDIA .. "sl_halo.tga"); go.spark:SetSize(26, 60); PaintTex(go.spark, 1, 0.93, 0.8, 0.9); go.spark:Hide()
+        SL.go = go
+        SL.BuildSide(f)
+        -- volume : curseur à 6 positions, comme celui de l'échelle
+        local sd = CreateFrame("Frame", nil, dv); sd:SetSize(190, 20); sd:SetPoint("TOPRIGHT", 0, -32); sd:Hide(); SL.sound = sd
+        local val = Label(sd, 11, C.text, "RIGHT"); val:SetPoint("RIGHT"); val:SetWidth(38)
+        local sl = CreateFrame("Slider", nil, sd); sl:SetOrientation("HORIZONTAL"); sl:EnableMouse(true); sl:SetSize(110, 14); sl:SetPoint("RIGHT", val, "LEFT", -8, 0)
+        local lab = Label(sd, 10, C.muted, "RIGHT"); lab:SetPoint("RIGHT", sl, "LEFT", -8, 0); lab:SetText("Son")
+        local track = sl:CreateTexture(nil, "BACKGROUND"); track:SetColorTexture(1, 1, 1, 0.12); track:SetPoint("LEFT"); track:SetPoint("RIGHT"); track:SetHeight(3)
+        local fill = sl:CreateTexture(nil, "ARTWORK"); fill:SetColorTexture(AR()); fill:SetPoint("LEFT"); fill:SetHeight(3); fill:SetWidth(1)
+        OnAccent(function() fill:SetColorTexture(AR()) end)
+        sl:SetThumbTexture(FLAT)
+        local th = sl:GetThumbTexture(); th:SetTexture(MEDIA .. "circle.tga"); th:SetVertexColor(1, 1, 1, 1); th:SetSize(14, 14)
+        sl:SetMinMaxValues(0, 5); sl:SetValueStep(1)
+        if sl.SetObeyStepOnDrag then sl:SetObeyStepOnDrag(true) end
+        sl:SetScript("OnValueChanged", function(_, v, user)
+            v = math.max(0, math.min(5, math.floor(v + 0.5)))
+            val:SetText(v == 0 and "Muet" or v * 20 .. " %")
+            fill:SetWidth(math.max(1, v / 5 * 110))
+            if v == DB.slotVol then return end
+            DB.slotVol = v
+            if SL.snd and StopSound then pcall(StopSound, SL.snd); SL.snd = nil end   -- un son lancé garde son ancien volume
+            if user ~= false and SL.state == "idle" then SL.snd = SL.Play("even") end   -- extrait, pour juger
+        end)
+        sl:EnableMouseWheel(true)
+        sl:SetScript("OnMouseWheel", function(self, d) self:SetValue(math.max(0, math.min(5, (DB.slotVol or 5) + d))) end)
+        sl:SetValue(DB.slotVol or 5)
+        SL.vol = sl
+        left:SetScript("OnSizeChanged", SL.Fit)
+        f:SetScript("OnShow", function() SL.Fit(); for _, r in ipairs(SL.reels) do SL.Draw(r) end end)
+        f:SetScript("OnUpdate", function(_, dt) SL.Tick(dt) end)
+        f:SetScript("OnHide", function()   -- on quitte l'onglet pendant un tour : le résultat est compté sans attendre
+            if SL.state == "show" then SL.Finish() end
+            if SL.snd and StopSound then pcall(StopSound, SL.snd); SL.snd = nil end
+        end)
+        OnAccent(function() SL.Frame() end)
+    end
+
+    -- Remplit les lignes visibles à partir de la position de défilement
+    local function PaintRows()
+        local list, ignView = dv.list, dv.ignShown
+        if not list or dv.view == "slot" then return end
+        local buy, log, S = dv.view == "buy", dv.view == "log", state.deSess
+        local pool = math.max(12, math.ceil((dv.sf:GetHeight() or 0) / ROWH) + 2)
+        local first = math.max(0, math.floor((dv.sf:GetVerticalScroll() or 0) / ROWH))
+        local used = {}
+        for i = first + 1, math.min(#list, first + pool) do
+            local e, k = list[i], (i - 1) % pool + 1
+            local r = DRow(k)
+            used[k] = true
+            if r.pos ~= i then
+                r.pos = i
+                r:ClearAllPoints()
+                r:SetPoint("TOPLEFT", dv.content, "TOPLEFT", 0, -(i - 1) * ROWH); r:SetPoint("TOPRIGHT", dv.content, "TOPRIGHT", 0, -(i - 1) * ROWH)
+                r.bg:SetColorTexture(1, 1, 1, i % 2 == 0 and 0.03 or 0)
+            end
             r.entry, r.act.entry = e, e
             r:Show()
             r.icon:SetTexture(e.icon)
-            r.name:SetText("|c" .. QHex(e.q) .. e.name .. "|r")
+            r.name:SetText("|c" .. QHex(e.q) .. e.name .. "|r" .. (buy and e.lvl and "  |cff8b919cniv. " .. e.lvl .. "|r" or "") .. ((e.count or 1) > 1 and "  |cff8b919c× " .. e.count .. "|r" or ""))
             local f = r.f
             r.act:SetShown(not log); r.got:SetShown(log)
             if ignView then for _, fs in pairs(f) do fs:SetText("") end
@@ -3883,7 +4865,6 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
                 else f.rate:SetText(Grey("?")) end
                 f.vendor:SetText(e.vendor and Money(e.vendor) or Grey("—"))
                 f.gain:SetText(e.gain and ((e.gain > 0 and "|cff4ade80+|r" or "") .. Profit(e.gain)) or Grey("—"))
-                if e.verdict == "de" then n = n + 1; total = total + e.gain end
             end
             local v = VERDICT[e.verdict] or VERDICT.set
             r.act.vcol = v[2]; r.act.text:SetText(v[1])
@@ -3898,14 +4879,129 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             r.x:SetShown(not ignView)
             r:SetAlpha((e.verdict == "rank" or e.verdict == "set") and 0.55 or 1)
         end
-        for i = #list + 1, #drows do drows[i]:Hide(); drows[i].entry, drows[i].act.entry = nil, nil end
+        for k, r in ipairs(drows) do if not used[k] then r:Hide(); r.entry, r.act.entry = nil, nil end end
+    end
+
+    -- Liste d'achat vide après un scan : dit pourquoi, avec l'objet le plus proche d'être rentable
+    local function WhyEmpty()
+        local on, miss = AS.On(), AS.Missing()
+        if #on == 0 then return "Coche « Vert », « Bleu » ou « Violet » pour voir des annonces." end
+        if #miss == #on then return "Les " .. AS.Names(miss) .. " n'ont pas encore été scannés : clique sur « Ajouter les " .. AS.Names(miss, ", ") .. " »." end
+        if AS.Lvl() then
+            local other = 0
+            for _, s in ipairs(AS.snap) do
+                local v = DB["deQ" .. s.q] and not DB.deIgnore[s.id] and not AS.InLvl(s.lvl) and DeValue(s.weapon, s.q, s.lvl)
+                if v and s.min <= PriceLimit(v.de) then other = other + 1 end
+            end
+            return "Aucune annonce rentable " .. AS.LvlText() .. " avec ces réglages." .. (other > 0 and string.format("\n\n%d objet%s intéressant%s à d'autres niveaux : vide les cases « Niveau » pour tout voir.", other, other > 1 and "s" or "", other > 1 and "s" or "") or "")
+        end
+        local best
+        for q = 2, 4 do
+            local x = DB["deQ" .. q] and AS.near and AS.near[q]
+            if x and (not best or x.k < best.k) then best = x end
+        end
+        local anyLow = false
+        for _, s in ipairs(AS.snap) do if DB["deQ" .. s.q] and not DB.deIgnore[s.id] then anyLow = true; break end end
+        if anyLow then return "Aucune annonce avec ces réglages. Baisse la marge ou monte le prix max : le tri se fait sans rescanner." end
+        local what = #on == 1 and "objet " .. QN[on[1]][1] or "objet"
+        return "Aucun " .. what .. " n'est moins cher que ce que rapporte son dez." .. (best and string.format("\n\nLe plus proche : %s à %s, pour un dez de %s après commission.", ItemName(best.id), Money(best.min), Money(best.de)) or "")
+    end
+    RefreshDez = function()
+        if not dv or not frame:IsShown() or DB.tab ~= "de" then return end
+        NormalizeSource()
+        dv.tsm:SetShown(HasTSM()); dv.auc:SetShown(HasAuc())
+        dv.tsm:SetActive(DB.source == "TSM"); dv.auc:SetActive(DB.source ~= "TSM")
+        dv.scan:SetAlpha(Hooks.AHOpen() and 1 or 0.5)   -- estompé tant que l'hôtel des ventes est fermé
+        for q = 2, 4 do dv["q" .. q]:SetChecked(DB["deQ" .. q]) end
+        dv.only:SetChecked(DB.deOnly)
+        if not dv.rate:HasFocus() then dv.rate:SetText(Num(DB.deMinSold or 1)) end
+        local nIgn = 0
+        for _ in pairs(DB.deIgnore) do nIgn = nIgn + 1 end
+        local buy, log, slot = dv.view == "buy", dv.view == "log", dv.view == "slot"
+        local S = state.deSess
+        local ignView = dv.ignView and not buy and not log and not slot
+        dv.vBag:SetActive(not buy and not log and not slot); dv.vBuy:SetActive(buy); dv.vLog:SetActive(log); dv.vSlot:SetActive(slot)
+        for _, w in ipairs(dv.bagUI) do w:SetShown(not buy and not log and not slot) end
+        for _, w in ipairs({ dv.sf, dv.headF, dv.lines }) do w:SetShown(not slot) end
+        for _, w in ipairs(dv.logUI) do w:SetShown(log) end
+        for _, w in ipairs({ dv.q2, dv.q3 }) do w:SetShown(not log) end
+        dv.q4:SetShown(not log and not slot)
+        dv.free:SetShown(slot); dv.free:SetChecked(DB.slotFree)
+        dv.scan:SetShown(not log and not slot)
+        if log then
+            dv.tsm:Hide(); dv.auc:Hide()
+            for _, b in ipairs(dv.logUI) do b:SetActive(b.per == dv.per) end
+        end
+        dv.info:SetPoint("RIGHT", dv, "TOPRIGHT", log and 0 or -200, -42)
+        for _, w in ipairs(dv.buyUI) do w:SetShown(buy) end
+        AS.Bar()
+        dv.warn:SetShown(buy and not S)
+        dv.fin:SetShown(buy and S and true or false)
+        SL.sound:SetShown(slot); SL.f:SetShown(slot)
+        if slot then
+            dv.bar:Hide()
+            dv.empty:Hide()
+            dv.hint:SetText("« Lancer » désenchante vraiment l'objet affiché   ·   Le résultat vient du jeu, la machine ne fait que le montrer   ·   Tout est compté dans le Bilan")
+            SL.Refresh()
+            return
+        end
+        if buy then
+            for eb, v in pairs({ [dv.margin] = DB.deMargin or 20, [dv.maxP] = DB.deMaxPrice or 5, [dv.budget] = DB.deBudget or 20 }) do
+                if not eb:HasFocus() then eb:SetText(Num(v)) end
+            end
+            for eb, key in pairs({ [dv.lvlA] = "deLvlMin", [dv.lvlB] = "deLvlMax" }) do
+                if not eb:HasFocus() then eb:SetText(DB[key] and Num(DB[key]) or ""); eb:SetBackdropBorderColor(unpack(DB[key] and C.accent or C.border)) end
+            end
+            dv.scan.text:SetText(Scanning() and "Arrêter le scan" or not next(AS.have) and "Scanner les " .. (#AS.On() > 0 and AS.Names(AS.On(), ", ") or "objets")
+                or #AS.Missing() > 0 and "Ajouter les " .. AS.Names(AS.Missing(), ", ")
+                or AS.todo > 0 and string.format("Vérifier la suite (%d)", AS.todo) or "Rescanner l'HV")
+            dv.scan:SetAlpha(S and Hooks.AHOpen() and 1 or 0.5)
+        end
+        dv.ign:SetActive(ignView)
+        dv.ign.text:SetText(ignView and "Retour" or string.format("Ignorés (%d)", nIgn))
+        local list
+        if ignView then
+            list = {}
+            for id, link in pairs(DB.deIgnore) do
+                local name, _, q = C_Item.GetItemInfo(id)
+                local _, _, _, _, icon = C_Item.GetItemInfoInstant(id)
+                list[#list + 1] = { id = id, link = link, name = name or ItemName(id), q = q or 1, icon = icon, verdict = "back" }
+            end
+            table.sort(list, function(a, b) return a.name < b.name end)
+        elseif buy then
+            list = {}
+            if S and AS.state ~= "mats" and AS.state ~= "browse" and AS.state ~= "filter" then
+                BuildRows()
+                for _, e in ipairs(AS.rows) do list[#list + 1] = e end
+            end
+            SortList(list)
+            for i = #list, 101, -1 do list[i] = nil end   -- les 100 premières selon le tri ; les suivantes remontent après chaque achat
+        elseif log then list = BL.List()
+        else list = ScanBags() end
+        -- la liste a changé sous la souris : court délai avant d'accepter un nouveau clic
+        local sig = {}
+        for _, e in ipairs(list) do sig[#sig + 1] = (e.bag or "") .. ":" .. (e.slot or "") .. ":" .. (e.auc or e.id) end
+        sig = table.concat(sig, ",")
+        if sig ~= dv.sig then dv.sig = sig; state.deLock = math.max(state.deLock or 0, GetTime() + 0.6) end
+
+        if not ignView and not buy and not log then
+            local nm, k = {}, 0
+            for _, e in ipairs(state.deAll or {}) do if not e.bound and not nm[e.name] then nm[e.name] = true; k = k + 1 end end
+            dv.scan.text:SetText(string.format("Scanner compos + objets (%d)", dv.scanN + k))
+        end
+        local n, total = 0, 0
+        for _, e in ipairs(list) do if e.verdict == "de" then n = n + 1; total = total + e.gain end end
         dv.content:SetHeight(math.max(1, #list * ROWH))
         local maxS = math.max(0, #list * ROWH - dv.sf:GetHeight())
         if dv.sf:GetVerticalScroll() > maxS then dv.sf:SetVerticalScroll(maxS) end
+        dv.list, dv.ignShown = list, ignView
+        PaintRows()
+        dv.SyncBar()
         dv.empty:SetShown(#list == 0)
+        dv.lines:SetShown(#list > 0)
         if buy and not S then dv.empty:Hide() end
-        dv.empty:SetText(log and (dv.per and "Rien sur cette période." or "Aucun achat ni désenchantement enregistré pour l'instant.") or ignView and "Aucun objet ignoré." or buy and (Scanning() and "Scan de l'hôtel des ventes en cours..."
-            or #AS.snap > 0 and "Aucune annonce avec ces réglages. Baisse la marge : le tri se fait sans rescanner." or "Clique sur « Scanner l'HV » pour commencer.") or "Aucun objet à désenchanter dans tes sacs avec ces filtres.")
+        dv.empty:SetText(log and (dv.per and "Rien sur cette période." or "Aucun achat ni désenchantement enregistré pour l'instant.") or ignView and "Aucun objet ignoré." or buy and (Scanning() and "Scan de l'hôtel des ventes en cours... " .. AS.Prog()
+            or next(AS.have) and WhyEmpty() or "Coche les qualités voulues, puis clique sur « Scanner » en haut à droite.") or "Aucun objet à désenchanter dans tes sacs avec ces filtres.")
         for key, h in pairs(dv.heads) do
             local on = (log and dv.logSort or not log and (DB.deSort or "gain")) == key and not ignView
             h.fs:SetTextColor(unpack(on and C.accent or C.chalk))
@@ -3916,11 +5012,14 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         if buy then
             local t
             if not S then t = "Session non commencée"
+            elseif AS.state == "mats" then t = "Lecture du prix des compos..."
             elseif AS.state == "browse" then t = string.format("Lecture de l'HV : %d objets", AS.total or 0)
             elseif AS.state == "filter" then t = "Tri des objets..."
-            elseif AS.state == "search" then t = string.format("Vérification %d / %d · %d annonce%s", AS.idx, #AS.keys, #AS.rows, #AS.rows > 1 and "s" or "")
+            elseif AS.state == "search" then t = string.format("Vérification %d / %d · %d annonce%s", AS.idx, #AS.keys, AS.count or 0, (AS.count or 0) > 1 and "s" or "")
             else
-                t = string.format("%d annonce%s", #AS.rows, #AS.rows > 1 and "s" or "")
+                t = string.format("%d annonce%s", AS.count or 0, (AS.count or 0) > 1 and "s" or "")
+                if #AS.rows > 100 then t = t .. string.format(" · 100 premières lignes sur %d", #AS.rows)
+                elseif (AS.count or 0) > #AS.rows then t = t .. string.format(" sur %d ligne%s", #AS.rows, #AS.rows > 1 and "s" or "") end
                 if AS.time then local m = math.floor((GetTime() - AS.time) / 60); t = t .. " · scan " .. (m < 1 and "à l'instant" or "il y a " .. m .. " min") end
             end
             if S then t = t .. string.format(" · %d acheté%s · dépensé %s sur %s", S.n, S.n > 1 and "s" or "", S.spent > 0 and Money(S.spent) or "0", Money(S.budget)) end
@@ -3932,6 +5031,8 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             if state.deRank then t = t .. " · Enchantement " .. state.deRank end
             t = t .. string.format(" · %d à désenchanter", n)
             if n > 0 then t = t .. " : +" .. Money(total) .. " par rapport à la vente" end
+            local st = SV.Status()
+            if st then t = t .. " · " .. (SV.on and "|cff8cb8ff" or "|cffadb5c2") .. "Récupérateur : " .. st .. "|r" end
             if not state.deKnown then t = t .. " · |cffffb35cventes par jour indisponibles (données TSM absentes)|r" end
             dv.info:SetText(t)
         end
@@ -3945,20 +5046,36 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
 
     Hooks.BuildDez = function()
         dv = CreateFrame("Frame", nil, frame)
-        dv:SetPoint("TOPLEFT", 16, -104); dv:SetPoint("BOTTOMRIGHT", -16, 14)
+        dv:SetPoint("TOPLEFT", 21, -104); dv:SetPoint("BOTTOMRIGHT", -21, 13)
         dv:Hide()
         frame.dv = dv
         dv.tsm = FlatButton(dv, 60, 24, "TSM"); dv.tsm:SetPoint("TOPLEFT", 0, 0)
         dv.tsm:SetScript("OnClick", function() DB.source = "TSM"; Changed() end)
-        dv.auc = FlatButton(dv, 90, 24, "Auctionator"); dv.auc:SetPoint("LEFT", dv.tsm, "RIGHT", 4, 0)
+        dv.auc = FlatButton(dv, 90, 24, "Auctionator"); dv.auc:SetPoint("LEFT", dv.tsm, "RIGHT", 5, 0)
         dv.auc:SetScript("OnClick", function() DB.source = "Auctionator"; Changed() end)
         local prev = dv.auc
-        for _, c in ipairs({ { "q2", "Vert", "deQ2" }, { "q3", "Bleu", "deQ3" }, { "q4", "Épique", "deQ4" }, { "only", "À dez seulement", "deOnly" } }) do
+        for _, c in ipairs({ { "q2", "Vert", "deQ2" }, { "q3", "Bleu", "deQ3" }, { "q4", "Violet", "deQ4" }, { "only", "À dez seulement", "deOnly" } }) do
             local ch = Checkbox(dv, c[2])
             ch:SetPoint("LEFT", prev, "RIGHT", prev == dv.auc and 14 or 6, 0)
             ch:SetScript("OnClick", function() DB[c[3]] = not DB[c[3]]; Changed() end)
             dv[c[1]] = ch; prev = ch
+            local col = ({ q2 = { 0.12, 1, 0 }, q3 = { 0.29, 0.64, 1 }, q4 = { 0.78, 0.49, 1 } })[c[1]]   -- couleur de la rareté
+            if col then ch.tcol = { col[1], col[2], col[3], 1 }; ch.hv.aApply(ch.hv, 0) end
         end
+        local fr = Checkbox(dv, "Casino libre"); fr:SetPoint("LEFT", dv.q3, "RIGHT", 6, 0); fr:Hide(); dv.free = fr
+        fr:SetScript("OnClick", function()
+            DB.slotFree = not DB.slotFree
+            state.deLock = math.max(state.deLock or 0, GetTime() + 0.5)
+            RefreshDez()
+        end)
+        fr:HookScript("OnEnter", function(self)
+            local T = EtchebestCookMasterTip
+            T:SetOwner(self, "ANCHOR_BOTTOM"); T:AddLine("Casino libre", 1, 1, 1)
+            T:AddLine("Éteint : seulement les objets qui rapportent plus au dez qu'à la vente.", 0.8, 0.8, 0.8, true)
+            T:AddLine("Allumé : tous les verts et bleus de tes sacs, même s'ils valent plus à la vente. Les objets d'un ensemble, les violets et les objets ignorés ne sont jamais proposés.", 1, 0.7, 0.36, true)
+            T:Show()
+        end)
+        fr:HookScript("OnLeave", function() EtchebestCookMasterTip:Hide() end)
         dv.ign = FlatButton(dv, 88, 24, "Ignorés"); dv.ign:SetPoint("TOPRIGHT", 0, 0)
         dv.ign:SetScript("OnClick", function() dv.ignView = not dv.ignView; dv.sf:SetVerticalScroll(0); RefreshDez() end)
         local eb = CreateFrame("EditBox", nil, dv, "BackdropTemplate")
@@ -3977,13 +5094,13 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             RefreshDez()
         end)
         eb:SetScript("OnEnter", function(self)
-            GameTooltip:SetOwner(self, "ANCHOR_BOTTOM"); GameTooltip:AddLine("Ventes par jour minimum", 1, 1, 1)
-            GameTooltip:AddLine("En dessous, l'objet part trop rarement : son prix HV n'est pas compté dans le conseil. Moyenne régionale de TSM. 0 = toujours compter l'HV. Exemple : 0,5 = une vente tous les deux jours.", 0.8, 0.8, 0.8, true); GameTooltip:Show()
+            EtchebestCookMasterTip:SetOwner(self, "ANCHOR_BOTTOM"); EtchebestCookMasterTip:AddLine("Ventes par jour minimum", 1, 1, 1)
+            EtchebestCookMasterTip:AddLine("En dessous, l'objet part trop rarement : son prix HV n'est pas compté dans le conseil. Moyenne régionale de TSM. 0 = toujours compter l'HV. Exemple : 0,5 = une vente tous les deux jours.", 0.8, 0.8, 0.8, true); EtchebestCookMasterTip:Show()
         end)
-        eb:SetScript("OnLeave", function() GameTooltip:Hide() end)
+        eb:SetScript("OnLeave", function() EtchebestCookMasterTip:Hide() end)
         dv.rate = eb
         local rl = Label(dv, 11, C.text, "RIGHT"); rl:SetPoint("RIGHT", eb, "LEFT", -8, 0); rl:SetText("Vendus/jour min")
-        dv.bagUI = { dv.q4, dv.only, dv.ign, eb, rl }
+        dv.bagUI = { dv.only, dv.ign, eb, rl }
         dv.buyUI = {}
         -- champ numérique relié à un réglage
         local function Field(parent, w, key, def, lo, hi, tip)
@@ -3995,7 +5112,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             f:SetScript("OnEscapePressed", function(self) self.cancel = true; self:ClearFocus() end)
             local function Take(self)
                 local v = tonumber((self:GetText():gsub(",", ".")))
-                if v then DB[key] = math.max(lo, math.min(hi, v)) end
+                if v then DB[key] = math.max(lo, math.min(hi, def and v or math.floor(v))) elseif not def then DB[key] = nil end
             end
             f:SetScript("OnEditFocusGained", function(self) self.prev = DB[key]; self:SetBackdropBorderColor(unpack(C.accent)); self:HighlightText() end)
             f:SetScript("OnTextChanged", function(self, user)
@@ -4007,19 +5124,19 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             f:SetScript("OnEditFocusLost", function(self)
                 self:SetBackdropBorderColor(unpack(C.border))
                 self.n = (self.n or 0) + 1
-                if self.cancel then DB[key] = self.prev or DB[key] else Take(self) end
+                if self.cancel then if def then DB[key] = self.prev or DB[key] else DB[key] = self.prev end else Take(self) end
                 self.cancel = nil
-                self:SetText(Num(DB[key] or def))
+                self:SetText((DB[key] or def) and Num(DB[key] or def) or "")
                 if not dv.quiet then Changed() end
             end)
-            f:SetScript("OnEnter", function(self) GameTooltip:SetOwner(self, "ANCHOR_BOTTOM"); GameTooltip:AddLine(tip, 1, 1, 1, true); GameTooltip:Show() end)
-            f:SetScript("OnLeave", function() GameTooltip:Hide() end)
+            f:SetScript("OnEnter", function(self) EtchebestCookMasterTip:SetOwner(self, "ANCHOR_BOTTOM"); EtchebestCookMasterTip:AddLine(tip, 1, 1, 1, true); EtchebestCookMasterTip:Show() end)
+            f:SetScript("OnLeave", function() EtchebestCookMasterTip:Hide() end)
             return f
         end
         -- cliquer sur un bouton ne quitte pas un champ : on valide ce qui est tapé avant d'agir
         function dv.Commit()
             dv.quiet = true
-            for _, f in ipairs({ dv.margin, dv.maxP, dv.budget }) do if f:HasFocus() then f:ClearFocus() end end
+            for _, f in ipairs({ dv.margin, dv.maxP, dv.budget, dv.lvlA, dv.lvlB }) do if f:HasFocus() then f:ClearFocus() end end
             dv.quiet = nil
         end
         dv.fin = FlatButton(dv, 88, 24, "Terminer"); dv.fin:SetPoint("TOPRIGHT", 0, 0)
@@ -4028,18 +5145,18 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             local S = state.deSess
             state.deSess = nil
             if S and S.n > 0 then Chat(string.format("session dez terminée : %d achat%s, %s dépensés. Récupère les objets dans ta boîte aux lettres.", S.n, S.n > 1 and "s" or "", Money(S.spent))) end
-            ScanStop(#AS.snap > 0 and "done" or "idle")
+            ScanStop(next(AS.have) and "done" or "idle")
         end)
         dv.maxP = Field(dv, 44, "deMaxPrice", 5, 0.01, 99999, "Prix maximum pour un seul objet, en or. La liste se met à jour sans rescanner.")
         dv.maxP:SetPoint("TOPRIGHT", -98, 0)
-        local ml = Label(dv, 11, C.text, "RIGHT"); ml:SetPoint("RIGHT", dv.maxP, "LEFT", -8, 0); ml:SetText("Prix max (po)")
+        local ml = Label(dv, 11, C.text, "RIGHT"); ml:SetPoint("RIGHT", dv.maxP, "LEFT", -8, 0); ml:SetText("Max (po)")
         dv.margin = Field(dv, 40, "deMargin", 20, 0, 999, "Marge minimum entre le prix d'achat et la valeur moyenne du dez, en %. 0 = tout ce qui ne perd pas en moyenne. La liste se met à jour sans rescanner.")
         dv.margin:SetPoint("RIGHT", ml, "LEFT", -14, 0)
-        local gl = Label(dv, 11, C.text, "RIGHT"); gl:SetPoint("RIGHT", dv.margin, "LEFT", -8, 0); gl:SetText("Marge min %")
+        local gl = Label(dv, 11, C.text, "RIGHT"); gl:SetPoint("RIGHT", dv.margin, "LEFT", -8, 0); gl:SetText("Marge %")
         for _, w in ipairs({ dv.maxP, ml, dv.margin, gl }) do dv.buyUI[#dv.buyUI + 1] = w end
         -- choix de la vue, à gauche de la ligne d'infos
         dv.vBag = FlatButton(dv, 72, 20, "Mes sacs"); dv.vBag:SetPoint("TOPLEFT", 0, -32)
-        dv.vBuy = FlatButton(dv, 66, 20, "Acheter"); dv.vBuy:SetPoint("LEFT", dv.vBag, "RIGHT", 4, 0)
+        dv.vBuy = FlatButton(dv, 66, 20, "Acheter"); dv.vBuy:SetPoint("LEFT", dv.vBag, "RIGHT", 5, 0)
         dv.vBag:SetScript("OnClick", function() dv.view = nil; dv.sf:SetVerticalScroll(0); RefreshDez() end)
         dv.vBuy:SetScript("OnClick", function() dv.view = "buy"; dv.ignView = nil; dv.sf:SetVerticalScroll(0); RefreshDez() end)
         -- avertissement avant la session d'achat
@@ -4049,7 +5166,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         local wt = Label(wn, 14, { 1, 0.70, 0.36, 1 }, "CENTER"); wt:SetPoint("TOP", 0, -18); wt:SetText("Avant de commencer la session")
         for i, t in ipairs({ "Chaque clic sur « Acheter » dépense ton or tout de suite, sans confirmation.",
             "La valeur du dez est une moyenne : un objet peut rapporter moins que son prix.",
-            "Scanne d'abord les compos dans « Mes sacs » : de vieux prix faussent tout.",
+            "Avec Auctionator, le prix des compos est relu au début de chaque scan.",
             "Les achats sont bloqués dès que le budget ci-dessous est atteint." }) do
             local d = Label(wn, 11, C.accent, "LEFT"); d:SetPoint("TOPLEFT", 22, -28 - i * 24); d:SetText("•"); OnAccent(function() d:SetTextColor(unpack(C.accent)) end)
             local l = Label(wn, 11, C.text, "LEFT"); l:SetPoint("TOPLEFT", 36, -28 - i * 24); l:SetText(t)
@@ -4064,24 +5181,29 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             Log("session dez : budget " .. tostring(DB.deBudget) .. " po, prix max " .. tostring(DB.deMaxPrice) .. " po, marge " .. tostring(DB.deMargin) .. " %")
             state.deSess = { budget = math.floor((DB.deBudget or 20) * 10000 + 0.5), spent = 0, n = 0, gain = 0 }
             -- un scan de moins de 30 minutes est réutilisé
-            if #AS.snap > 0 and AS.time and GetTime() - AS.time < 1800 then Changed() else ScanStart() end
+            if next(AS.have) and AS.time and GetTime() - AS.time < 1800 then
+                if #AS.Missing() > 0 then ScanStart(true) else Changed() end
+            else ScanStart() end
             RefreshDez()
         end)
         dv.warn, dv.go = wn, go
 
-        dv.vLog = FlatButton(dv, 54, 20, "Bilan"); dv.vLog:SetPoint("LEFT", dv.vBuy, "RIGHT", 4, 0)
+        dv.vLog = FlatButton(dv, 54, 20, "Bilan"); dv.vLog:SetPoint("LEFT", dv.vBuy, "RIGHT", 5, 0)
         dv.vLog:SetScript("OnClick", function() dv.view = "log"; dv.ignView = nil; dv.sf:SetVerticalScroll(0); RefreshDez() end)
         dv.logUI = {}
         for i, c in ipairs({ { "Aujourd'hui", 90, 1 }, { "7 jours", 66, 7 }, { "Tout", 54 } }) do
             local b = FlatButton(dv, c[2], 24, c[1])
-            if i == 1 then b:SetPoint("TOPLEFT", 0, 0) else b:SetPoint("LEFT", dv.logUI[i - 1], "RIGHT", 4, 0) end
+            if i == 1 then b:SetPoint("TOPLEFT", 0, 0) else b:SetPoint("LEFT", dv.logUI[i - 1], "RIGHT", 5, 0) end
             b.per = c[3]
             b:SetScript("OnClick", function() dv.per = c[3]; dv.sf:SetVerticalScroll(0); RefreshDez() end)
             dv.logUI[i] = b
         end
 
+        dv.vSlot = FlatButton(dv, 62, 20, "Casino"); dv.vSlot:SetPoint("LEFT", dv.vLog, "RIGHT", 5, 0)
+        dv.vSlot:SetScript("OnClick", function() dv.view = "slot"; dv.ignView = nil; RefreshDez() end)
+        SL.Build()
         dv.info = Label(dv, 10, C.muted, "LEFT")
-        dv.info:SetPoint("LEFT", dv.vLog, "RIGHT", 12, 0); dv.info:SetWordWrap(false)
+        dv.info:SetPoint("LEFT", dv.vSlot, "RIGHT", 13, 0); dv.info:SetWordWrap(false)
         -- Mise à jour des prix des composants (hôtel des ventes ouvert)
         local sc = FlatButton(dv, 190, 20, "Scanner")
         sc:SetPoint("TOPRIGHT", 0, -32)
@@ -4092,17 +5214,19 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
                 if not Scanning() then Hooks.ScanComponents(Hooks.DezTargets) end
             elseif Scanning() then ScanStop("done")
             elseif state.deSess then
-                if #AS.snap > 0 and AS.todo > 0 and not IsShiftKeyDown() then Verify() else ScanStart() end
+                if IsShiftKeyDown() or not next(AS.have) then ScanStart()
+                elseif #AS.Missing() > 0 then ScanStart(true)
+                elseif AS.todo > 0 then Verify() else ScanStart() end
             else Chat("lis l'avertissement et commence la session d'abord.") end
         end)
         sc:HookScript("OnEnter", function(self)
             if dv.view == "buy" then
-                GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-                GameTooltip:AddLine("Scanner l'hôtel des ventes", 1, 1, 1)
-                GameTooltip:AddLine("Cherche les armes et armures vendues moins cher que leur valeur au dez. Les " .. MAXKEYS .. " objets les plus prometteurs sont vérifiés d'affilée.", 0.75, 0.75, 0.75, true)
-                GameTooltip:AddLine("Le scan reste en mémoire : change la marge, le prix ou la qualité, la liste se trie toute seule.", 0.75, 0.75, 0.75, true)
-                if #AS.snap > 0 then GameTooltip:AddLine("Maj + clic : tout rescanner.", 0.6, 0.8, 1, true) end
-                GameTooltip:Show()
+                EtchebestCookMasterTip:SetOwner(self, "ANCHOR_BOTTOM")
+                EtchebestCookMasterTip:AddLine("Scanner l'hôtel des ventes", 1, 1, 1)
+                EtchebestCookMasterTip:AddLine("Cherche les armes et armures vendues moins cher que leur valeur au dez. Les " .. MAXKEYS .. " objets les plus prometteurs sont vérifiés d'affilée.", 0.75, 0.75, 0.75, true)
+                EtchebestCookMasterTip:AddLine("Le scan reste en mémoire : change la marge, le prix ou la qualité, la liste se trie toute seule.", 0.75, 0.75, 0.75, true)
+                if next(AS.have) then EtchebestCookMasterTip:AddLine("Maj + clic : tout rescanner.", 0.6, 0.8, 1, true) end
+                EtchebestCookMasterTip:Show()
                 return
             end
             local noPrice, oldest = 0, nil
@@ -4114,23 +5238,38 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
                     if ok and type(age) == "number" then oldest = math.max(oldest or 0, age) end
                 end
             end
-            GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-            GameTooltip:AddLine("Scanner les composants et mes objets", 1, 1, 1)
-            GameTooltip:AddLine("Cherche dans Auctionator toutes les poussières, essences, éclats et cristaux, plus les objets non liés de la liste, puis relit les prix.", 0.75, 0.75, 0.75, true)
-            if noPrice > 0 then GameTooltip:AddLine(noPrice .. " composant" .. (noPrice > 1 and "s" or "") .. " sans prix connu.", 1, 0.7, 0.36) end
-            if oldest and DB.source ~= "TSM" then GameTooltip:AddLine("Prix Auctionator le plus ancien : " .. (oldest == 0 and "aujourd'hui" or oldest .. " jour" .. (oldest > 1 and "s" or "")) .. ".", 0.75, 0.75, 0.75) end
-            if not Hooks.AHOpen() then GameTooltip:AddLine("Ouvre l'hôtel des ventes pour lancer le scan.", 1, 0.5, 0.45) end
-            GameTooltip:Show()
+            EtchebestCookMasterTip:SetOwner(self, "ANCHOR_BOTTOM")
+            EtchebestCookMasterTip:AddLine("Scanner les composants et mes objets", 1, 1, 1)
+            EtchebestCookMasterTip:AddLine("Cherche dans Auctionator toutes les poussières, essences, éclats et cristaux, plus les objets non liés de la liste, puis relit les prix.", 0.75, 0.75, 0.75, true)
+            if noPrice > 0 then EtchebestCookMasterTip:AddLine(noPrice .. " composant" .. (noPrice > 1 and "s" or "") .. " sans prix connu.", 1, 0.7, 0.36) end
+            if oldest and DB.source ~= "TSM" then EtchebestCookMasterTip:AddLine("Prix Auctionator le plus ancien : " .. (oldest == 0 and "aujourd'hui" or oldest .. " jour" .. (oldest > 1 and "s" or "")) .. ".", 0.75, 0.75, 0.75) end
+            if not Hooks.AHOpen() then EtchebestCookMasterTip:AddLine("Ouvre l'hôtel des ventes pour lancer le scan.", 1, 0.5, 0.45) end
+            EtchebestCookMasterTip:Show()
         end)
-        sc:HookScript("OnLeave", function() GameTooltip:Hide() end)
+        sc:HookScript("OnLeave", function() EtchebestCookMasterTip:Hide() end)
         dv.scan = sc
         dv.info:SetPoint("RIGHT", dv, "TOPRIGHT", -200, -42)
-        if ROUND then Hooks.FxPanel(dv, 0, -60, 0, 24) end
+        if ROUND then Hooks.FxPanel(dv, 0, -65, -13, 25) end
+        local pg = CreateFrame("Frame", nil, dv); pg:SetPoint("TOPLEFT", 0, -56); pg:SetPoint("TOPRIGHT", -13, -56); pg:SetHeight(5); pg:Hide(); dv.prog = pg
+        local pb = pg:CreateTexture(nil, "BACKGROUND"); pb:SetAllPoints(); pb:SetColorTexture(1, 1, 1, 0.08)
+        pg.fill = pg:CreateTexture(nil, "ARTWORK"); pg.fill:SetPoint("TOPLEFT"); pg.fill:SetPoint("BOTTOMLEFT"); pg.fill:SetWidth(1); pg.fill:SetColorTexture(AR())
+        OnAccent(function() pg.fill:SetColorTexture(AR()) end)
 
-        local head = CreateFrame("Frame", nil, dv)
-        head:SetPoint("TOPLEFT", 0, -65); head:SetPoint("TOPRIGHT", 0, -65); head:SetHeight(20)
-        local hn = Label(head, 10, C.chalk, "LEFT"); hn:SetPoint("LEFT", 44, 0); dv.hn = hn
+        local head = CreateFrame("Frame", nil, dv); dv.headF = head
+        head:SetPoint("TOPLEFT", 0, -70); head:SetPoint("TOPRIGHT", -18, -70); head:SetHeight(20)
+        local hn = Label(head, 10, C.chalk, "LEFT"); hn:SetPoint("LEFT", 47, 0); dv.hn = hn
         local ha = Label(head, 10, C.chalk, "CENTER"); ha:SetPoint("RIGHT", -30, 0); ha:SetWidth(114); dv.ha = ha
+        -- recherche par niveau, au-dessus des boutons « Acheter »
+        dv.lvlB = Field(head, 34, "deLvlMax", nil, 1, 999); dv.lvlB:SetPoint("RIGHT", -8, 0)
+        local la = Label(head, 10, C.chalk, "CENTER"); la:SetPoint("RIGHT", dv.lvlB, "LEFT", -5, 0); la:SetText("à")
+        dv.lvlA = Field(head, 34, "deLvlMin", nil, 1, 999); dv.lvlA:SetPoint("RIGHT", la, "LEFT", -5, 0)
+        local ln = Label(head, 10, C.chalk, "RIGHT"); ln:SetPoint("RIGHT", dv.lvlA, "LEFT", -6, 0); ln:SetText("NIVEAU")
+        for _, f in ipairs({ dv.lvlA, dv.lvlB }) do
+            f:SetHeight(20); f:SetMaxLetters(3)
+            f:SetScript("OnEnter", AS.LvlTip)
+        end
+        dv.lvlA:SetScript("OnTabPressed", function() dv.lvlB:SetFocus() end); dv.lvlB:SetScript("OnTabPressed", function() dv.lvlA:SetFocus() end)
+        for _, w in ipairs({ dv.lvlA, dv.lvlB, la, ln }) do dv.buyUI[#dv.buyUI + 1] = w end
         dv.heads = {}
         for _, c in ipairs(COLD) do
             local h = CreateFrame("Button", nil, head)
@@ -4151,14 +5290,35 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         OnAccent(function() if DB.tab == "de" then RefreshDez() end end)
 
         local sf = CreateFrame("ScrollFrame", nil, dv)
-        sf:SetPoint("TOPLEFT", 0, -90); sf:SetPoint("BOTTOMRIGHT", 0, 28)
+        sf:SetPoint("TOPLEFT", 0, -96); sf:SetPoint("BOTTOMRIGHT", -18, 30)
         local content = CreateFrame("Frame", nil, sf); content:SetSize(700, 10); sf:SetScrollChild(content)
         sf:SetScript("OnSizeChanged", function(_, w) content:SetWidth(math.max(1, w)) end)
         dv.sf, dv.content = sf, content
+        local bar = CreateFrame("Slider", nil, dv, "BackdropTemplate")
+        bar:SetOrientation("VERTICAL"); bar:SetPoint("TOPRIGHT", 0, -96); bar:SetPoint("BOTTOMRIGHT", 0, 30); bar:SetWidth(5)
+        Skin(bar, { 1, 1, 1, 0.04 }, { 0, 0, 0, 0 }, "flat")
+        bar:SetThumbTexture(FLAT)
+        local thumb = bar:GetThumbTexture(); thumb:SetSize(5, 40)
+        bar:SetMinMaxValues(0, 0); bar:SetValueStep(1); bar:SetValue(0); bar:Hide()
+        bar.hv = { aCur = 0, aTarget = 0, aApply = function(_, t) thumb:SetColorTexture(C.accent[1], C.accent[2], C.accent[3], 0.8 + 0.2 * t) end }
+        bar.hv.aApply(bar.hv, 0)
+        OnAccent(function() bar.hv.aApply(bar.hv, bar.hv.aCur or 0) end)
+        bar:HookScript("OnEnter", function() AnimTo(bar.hv, 1) end); bar:HookScript("OnLeave", function() AnimTo(bar.hv, 0) end)
+        bar:SetScript("OnValueChanged", function(_, v) if math.abs(v - (sf:GetVerticalScroll() or 0)) > 0.5 then sf:SetVerticalScroll(v) end end)
+        dv.bar = bar
+        function dv.SyncBar()
+            local max = dv.view ~= "slot" and dv.list and math.max(0, #dv.list * ROWH - (sf:GetHeight() or 0)) or 0
+            bar:SetShown(max > 0)
+            if bar.max ~= max then bar.max = max; bar:SetMinMaxValues(0, max) end
+            local v = math.min(max, sf:GetVerticalScroll() or 0)
+            if math.abs((bar:GetValue() or 0) - v) > 0.5 then bar:SetValue(v) end
+        end
+        sf:HookScript("OnVerticalScroll", function() PaintRows(); dv.SyncBar() end)
+        sf:HookScript("OnSizeChanged", function() PaintRows(); dv.SyncBar() end)
         -- traits entre les colonnes, marge de 8 px en haut et en bas
-        local lines = CreateFrame("Frame", nil, dv); lines:SetAllPoints(sf); lines:SetFrameLevel(sf:GetFrameLevel() + 3)
+        local lines = CreateFrame("Frame", nil, dv); dv.lines = lines; lines:SetAllPoints(sf); lines:SetFrameLevel(sf:GetFrameLevel() + 3)
         for _, c in ipairs(COLD) do
-            for _, x in ipairs(c[1] == "gain" and { c[3] - 7, c[3] + c[4] + 7 } or { c[3] + c[4] + 7 }) do
+            for _, x in ipairs(c[1] == "gain" and { c[3] - 6, c[3] + c[4] + 7 } or { c[3] + c[4] + 7 }) do
                 local t = lines:CreateTexture(nil, "OVERLAY")
                 t:SetColorTexture(C.chalk[1], C.chalk[2], C.chalk[3], 0.14); t:SetWidth(1); NoSnap(t)
                 t:SetPoint("TOPRIGHT", -x, -8); t:SetPoint("BOTTOMRIGHT", -x, 8)
@@ -4170,6 +5330,57 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
     end
 end
 Hooks.InitDez()
+
+-- Champ de recherche de l'onglet Recettes
+Hooks.BuildSearch = function()
+    local f = CreateFrame("EditBox", nil, frame, "BackdropTemplate")
+    f:SetSize(233, 22); f:SetPoint("TOPLEFT", 21, -136)
+    f:SetAutoFocus(false); f:SetMaxLetters(60)
+    SetFontSafe(f, 11); f:SetJustifyH("LEFT"); f:SetTextColor(unpack(C.text)); f:SetTextInsets(10, 24, 0, 0)
+    Skin(f, C.panel, C.border)
+    f.ph = Label(f, 11, C.muted, "LEFT"); f.ph:SetPoint("LEFT", 10, 0); f.ph:SetText("Rechercher : recette ou composant")
+    local x = CreateFrame("Button", nil, f)
+    x:SetSize(20, 20); x:SetPoint("RIGHT", -2, 0); x:Hide()
+    x.t = Label(x, 15, C.muted, "CENTER"); x.t:SetPoint("CENTER"); x.t:SetText("×")
+    x.aCur, x.aTarget = 0, 0
+    x.aApply = function(self, t) self.t:SetTextColor(Mix(C.muted, { 1, 1, 1, 1 }, t)) end
+    x:SetScript("OnEnter", function(self) AnimTo(self, 1) end)
+    x:SetScript("OnLeave", function(self) AnimTo(self, 0) end)
+    local function Apply()
+        local q = Hooks.Norm(f:GetText()):gsub("^%s+", ""):gsub("%s+$", "")
+        q = q ~= "" and q or nil
+        if q == state.search then return end
+        state.search, state.searchTry = q, 0
+        if frame.scroll then frame.scroll:SetVerticalScroll(0) end
+        Refresh()
+    end
+    -- quiet : appelé pendant un calcul, la liste est déjà en train de se refaire
+    Hooks.ClearSearch = function(quiet)
+        f:SetText(""); f.ph:Show(); x:Hide()
+        if quiet then state.search, state.searchProf = nil, nil else Apply() end
+    end
+    x:SetScript("OnClick", function() Hooks.ClearSearch(); f:ClearFocus() end)
+    f:SetScript("OnTextChanged", function(self, user)
+        local empty = self:GetText() == ""
+        self.ph:SetShown(empty); x:SetShown(not empty)
+        if not user then return end
+        self.n = (self.n or 0) + 1
+        local n = self.n
+        C_Timer.After(0.15, function() if self.n == n then Apply() end end)   -- attend la fin de la frappe
+    end)
+    f:SetScript("OnEnterPressed", f.ClearFocus)
+    f:SetScript("OnEscapePressed", function(self) Hooks.ClearSearch(); self:ClearFocus() end)
+    f:SetScript("OnEditFocusGained", function(self) self:SetBackdropBorderColor(unpack(C.accent)); self:HighlightText() end)
+    f:SetScript("OnEditFocusLost", function(self) self:SetBackdropBorderColor(unpack(C.border)); self:HighlightText(0, 0) end)
+    f:SetScript("OnEnter", function(self)
+        EtchebestCookMasterTip:SetOwner(self, "ANCHOR_BOTTOM")
+        EtchebestCookMasterTip:AddLine("Rechercher dans le métier affiché", 1, 1, 1)
+        EtchebestCookMasterTip:AddLine("Nom de la recette, de l'objet fabriqué ou d'un composant. Les accents ne comptent pas. Échap : tout réafficher.", 0.8, 0.8, 0.8, true)
+        EtchebestCookMasterTip:Show()
+    end)
+    f:SetScript("OnLeave", function() EtchebestCookMasterTip:Hide() end)
+    frame.search = f
+end
 
 local function CreateUI()
     frame = CreateFrame("Frame", "EtchebestCookMasterFrame", UIParent, "BackdropTemplate")
@@ -4210,17 +5421,17 @@ local function CreateUI()
     if ROUND then
         caps:Hide()
         SetFontSafe(title, 21, "", true)
-        title:ClearAllPoints(); title:SetPoint("TOPLEFT", 16, -11)
+        title:ClearAllPoints(); title:SetPoint("TOPLEFT", 21, -13)
         title:SetText(Hooks.fx and ("Etchebest |cff" .. AccentHex() .. "CookMaster|r") or "Etchebest CookMaster")
     end
     local sub = Label(frame, 10, C.muted, "LEFT")
     frame.sub = sub
-    sub:SetPoint("TOPLEFT", 16, ROUND and -39 or -45)
+    sub:SetPoint("TOPLEFT", 21, -39)
     sub:SetText("la rentabilité à la carte")
 
     local close = FlatButton(frame, 26, 26, "×")
     if ROUND then close:SetSize(24, 24) end
-    if ROUND then close:SetPoint("TOPRIGHT", -16, -11) else close:SetPoint("TOPRIGHT", -10, -10) end
+    if ROUND then close:SetPoint("TOPRIGHT", -21, -13) else close:SetPoint("TOPRIGHT", -10, -10) end
     SetFontSafe(close.text, 16)
     close.aApply = function(self, t)
         self:SetBackdropBorderColor(Mix({ 0.62, 0.20, 0.20, 1 }, { 0.95, 0.32, 0.32, 1 }, t))
@@ -4307,9 +5518,9 @@ local function CreateUI()
         end
         b:SetScript("OnEnter", function(self)
             AnimTo(self, 1)
-            GameTooltip:SetOwner(self, "ANCHOR_BOTTOM"); GameTooltip:AddLine(c[1], 1, 1, 1); GameTooltip:Show()
+            EtchebestCookMasterTip:SetOwner(self, "ANCHOR_BOTTOM"); EtchebestCookMasterTip:AddLine(c[1], 1, 1, 1); EtchebestCookMasterTip:Show()
         end)
-        b:SetScript("OnLeave", function(self) AnimTo(self, 0); GameTooltip:Hide() end)
+        b:SetScript("OnLeave", function(self) AnimTo(self, 0); EtchebestCookMasterTip:Hide() end)
         b:SetScript("OnClick", function(self)
             if self.uni then Hooks.SetRainbow(not DB.rainbow)
             elseif self.rgb then Hooks.SetAccent(self.rgb[1], self.rgb[2], self.rgb[3], self.preset)
@@ -4338,7 +5549,7 @@ local function CreateUI()
     -- Onglets
     frame.tabs, frame.tabOrder = {}, {}
     local tx = 16
-    if Hooks.fx then tx = 12
+    if Hooks.fx then tx = 21
     elseif ROUND then
         local seg = CreateFrame("Frame", nil, frame, "BackdropTemplate")
         seg:SetPoint("TOPLEFT", 16, -55)
@@ -4361,18 +5572,18 @@ local function CreateUI()
 
     -- Barre d'outils
     local btnTSM = FlatButton(frame, 60, 24, "TSM")
-    btnTSM:SetPoint("TOPLEFT", 16, -96)
+    btnTSM:SetPoint("TOPLEFT", 21, -104)
     btnTSM:SetScript("OnClick", function() DB.source = "TSM"; Refresh() end)
     local btnAuc = FlatButton(frame, 90, 24, "Auctionator")
-    btnAuc:SetPoint("LEFT", btnTSM, "RIGHT", ROUND and 4 or -1, 0)
+    btnAuc:SetPoint("LEFT", btnTSM, "RIGHT", 5, 0)
     btnAuc:SetScript("OnClick", function() DB.source = "Auctionator"; Refresh() end)
     frame.btnTSM, frame.btnAuc = btnTSM, btnAuc
     -- Aucun addon de prix : liens pour les télécharger
     local dlAuc = FlatButton(frame, 150, 24, "Obtenir Auctionator")
-    dlAuc:SetPoint("TOPLEFT", 16, -96)
+    dlAuc:SetPoint("TOPLEFT", 21, -104)
     dlAuc:SetScript("OnClick", function() Hooks.ShowURL("Auctionator", "https://www.curseforge.com/wow/addons/auctionator") end)
     local dlTSM = FlatButton(frame, 130, 24, "Obtenir TSM")
-    dlTSM:SetPoint("LEFT", dlAuc, "RIGHT", 4, 0)
+    dlTSM:SetPoint("LEFT", dlAuc, "RIGHT", 5, 0)
     dlTSM:SetScript("OnClick", function() Hooks.ShowURL("TradeSkillMaster", "https://www.tradeskillmaster.com/") end)
     dlAuc:Hide(); dlTSM:Hide()
     frame.dlAuc, frame.dlTSM = dlAuc, dlTSM
@@ -4383,34 +5594,34 @@ local function CreateUI()
         local none = (not t) and (not a)
         frame.btnTSM:SetShown(t); frame.btnAuc:SetShown(a)
         frame.dlAuc:SetShown(none); frame.dlTSM:SetShown(none)
-        frame.btnTSM:ClearAllPoints(); frame.btnTSM:SetPoint("TOPLEFT", 16, -96)
+        frame.btnTSM:ClearAllPoints(); frame.btnTSM:SetPoint("TOPLEFT", 21, -104)
         frame.btnAuc:ClearAllPoints()
-        if t then frame.btnAuc:SetPoint("LEFT", frame.btnTSM, "RIGHT", ROUND and 4 or -1, 0)
-        else frame.btnAuc:SetPoint("TOPLEFT", 16, -96) end
+        if t then frame.btnAuc:SetPoint("LEFT", frame.btnTSM, "RIGHT", 5, 0)
+        else frame.btnAuc:SetPoint("TOPLEFT", 21, -104) end
         local last = none and frame.dlTSM or (a and frame.btnAuc or frame.btnTSM)
         frame.lastSrcBtn = last
-        frame.chkProc:ClearAllPoints(); frame.chkProc:SetPoint("LEFT", last, "RIGHT", 20, 0)
+        frame.chkProc:ClearAllPoints(); frame.chkProc:SetPoint("LEFT", last, "RIGHT", 21, 0)
         frame.btnTSM:SetActive(DB.source == "TSM")
         frame.btnAuc:SetActive(DB.source ~= "TSM")
     end
 
     local chk = Checkbox(frame, "Proc Cordon bleu (x1.50)")
-    chk:SetPoint("LEFT", btnAuc, "RIGHT", 20, 0)
+    chk:SetPoint("LEFT", btnAuc, "RIGHT", 21, 0)
     chk:SetScript("OnClick", function() DB.cordon = not DB.cordon; Refresh() end)
     frame.chkProc = chk
 
     local chkU = Checkbox(frame, "Recettes non apprises")
-    chkU:SetPoint("TOPRIGHT", -16, -58)
+    chkU:SetPoint("TOPRIGHT", -21, -58)
     chkU:SetScript("OnClick", function() DB.showUnlearned = not DB.showUnlearned; Refresh() end)
     frame.chkUnl = chkU
 
     local chkS = Checkbox(frame, "Liste de courses")
-    chkS:SetPoint("TOPRIGHT", chkU, "TOPLEFT", -18, 0)
+    chkS:SetPoint("TOPRIGHT", chkU, "TOPLEFT", -21, 0)
     chkS:SetScript("OnClick", function() DB.showShop = not (DB.showShop ~= false); Hooks.ShopApply(); Refresh() end)
     frame.chkShop = chkS
 
     local lbl = Label(frame, 11, C.text, "LEFT")
-    lbl:SetPoint("LEFT", chk, "RIGHT", 16, 0)
+    lbl:SetPoint("LEFT", chk, "RIGHT", 13, 0)
     lbl:SetText("Crafts")
     frame.lblCrafts = lbl
     local eb = CreateFrame("EditBox", nil, frame, "BackdropTemplate")
@@ -4438,7 +5649,7 @@ local function CreateUI()
     frame.crafts = eb
 
     local lbl2 = Label(frame, 11, C.text, "LEFT")
-    lbl2:SetPoint("LEFT", eb, "RIGHT", 16, 0)
+    lbl2:SetPoint("LEFT", eb, "RIGHT", 13, 0)
     lbl2:SetText("Vendus/jour min")
     local eb2 = CreateFrame("EditBox", nil, frame, "BackdropTemplate")
     eb2:SetSize(60, 24)
@@ -4461,18 +5672,18 @@ local function CreateUI()
         self:SetText(tostring(DB.minSold))
     end)
     eb2:HookScript("OnEnter", function(self)
-        GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-        GameTooltip:AddLine("Taux de vente minimum", 1, 1, 1)
-        GameTooltip:AddLine("Cache les objets vendus moins de X fois par jour (moyenne région TSM). 0 = pas de filtre.", 0.8, 0.8, 0.8, true)
-        GameTooltip:Show()
+        EtchebestCookMasterTip:SetOwner(self, "ANCHOR_BOTTOM")
+        EtchebestCookMasterTip:AddLine("Taux de vente minimum", 1, 1, 1)
+        EtchebestCookMasterTip:AddLine("Cache les objets vendus moins de X fois par jour (moyenne région TSM). 0 = pas de filtre.", 0.8, 0.8, 0.8, true)
+        EtchebestCookMasterTip:Show()
     end)
-    eb2:HookScript("OnLeave", function() GameTooltip:Hide() end)
+    eb2:HookScript("OnLeave", function() EtchebestCookMasterTip:Hide() end)
     frame.minSold = eb2
 
     local btnRef = FlatButton(frame, 80, 24, "Actualiser")
-    btnRef:SetPoint("TOPRIGHT", -16, -96)
+    btnRef:SetPoint("TOPRIGHT", -21, -104)
     frame.stamp = Label(frame, 10, C.muted, "RIGHT")
-    frame.stamp:SetPoint("TOPRIGHT", -16, -128)
+    frame.stamp:SetPoint("TOPRIGHT", -21, -142)
     local baseApply = btnRef.aApply
     btnRef.aApply = function(self, t)
         baseApply(self, t)
@@ -4540,16 +5751,17 @@ local function CreateUI()
     scanBtn:SetPoint("RIGHT", profBtn, "LEFT", -8, 0)
     scanBtn:SetScript("OnClick", function() if Hooks.ScanComponents then Hooks.ScanComponents() end end)
     scanBtn:SetScript("OnEnter", function(self)
-        GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-        GameTooltip:AddLine("Scanner les objets et leurs composants", 1, 1, 1)
-        GameTooltip:AddLine("Lance dans Auctionator la recherche des objets fabriqués par les recettes affichées et de tous leurs composants, pour mettre leurs prix à jour, puis relit les prix.", 0.75, 0.75, 0.75, true)
-        GameTooltip:Show()
+        EtchebestCookMasterTip:SetOwner(self, "ANCHOR_BOTTOM")
+        EtchebestCookMasterTip:AddLine("Scanner les objets et leurs composants", 1, 1, 1)
+        EtchebestCookMasterTip:AddLine("Lance dans Auctionator la recherche des objets fabriqués par les recettes affichées et de tous leurs composants, pour mettre leurs prix à jour, puis relit les prix.", 0.75, 0.75, 0.75, true)
+        EtchebestCookMasterTip:Show()
     end)
-    scanBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    scanBtn:SetScript("OnLeave", function() EtchebestCookMasterTip:Hide() end)
     scanBtn:Hide()
     frame.scanBtn = scanBtn
     frame.info = Label(frame, 10, C.muted, "LEFT")
-    frame.info:SetPoint("TOPLEFT", 16, -128)
+    Hooks.BuildSearch()
+    frame.info:SetPoint("TOPLEFT", 267, -142)
     frame.info:SetPoint("RIGHT", frame.stamp, "LEFT", -12, 0)
     frame.info:SetWordWrap(false)
     local infoHit = CreateFrame("Frame", nil, frame)
@@ -4557,33 +5769,33 @@ local function CreateUI()
     infoHit:SetPoint("BOTTOMRIGHT", frame.info, "BOTTOMRIGHT", 0, -2)
     infoHit:EnableMouse(true)
     infoHit:SetScript("OnEnter", function(self)
-        GameTooltip:SetOwner(self, "ANCHOR_BOTTOMLEFT")
-        GameTooltip:AddLine("Détail du calcul", AR())
+        EtchebestCookMasterTip:SetOwner(self, "ANCHOR_BOTTOMLEFT")
+        EtchebestCookMasterTip:AddLine("Détail du calcul", AR())
         local N = math.max(1, DB.crafts or 1)
-        GameTooltip:AddDoubleLine("Crafts", tostring(N), 0.7, 0.7, 0.7, 1, 1, 1)
-        GameTooltip:AddDoubleLine("Commission HV", string.format("%d %%", (DB.ahCut or 5)), 0.7, 0.7, 0.7, 1, 1, 1)
+        EtchebestCookMasterTip:AddDoubleLine("Crafts", tostring(N), 0.7, 0.7, 0.7, 1, 1, 1)
+        EtchebestCookMasterTip:AddDoubleLine("Commission HV", string.format("%d %%", (DB.ahCut or 5)), 0.7, 0.7, 0.7, 1, 1, 1)
         if DB.minSold > 0 then
-            GameTooltip:AddDoubleLine("Filtre ventes/jour", "min. " .. DB.minSold, 0.7, 0.7, 0.7, 1, 1, 1)
+            EtchebestCookMasterTip:AddDoubleLine("Filtre ventes/jour", "min. " .. DB.minSold, 0.7, 0.7, 0.7, 1, 1, 1)
         end
         local parts = state.infoParts or {}
         if #parts > 0 then
-            GameTooltip:AddLine(" ")
-            GameTooltip:AddLine("Postes de travail", AR())
+            EtchebestCookMasterTip:AddLine(" ")
+            EtchebestCookMasterTip:AddLine("Postes de travail", AR())
             for _, st in ipairs(parts) do
-                GameTooltip:AddDoubleLine(st.name,
+                EtchebestCookMasterTip:AddDoubleLine(st.name,
                     st.price and (Money(st.price) .. " (" .. st.src .. ")") or "prix introuvable",
                     1, 1, 1, 0.9, 0.9, 0.9)
             end
-            GameTooltip:AddLine("Le prix de chaque poste est ajouté une seule fois au coût, quel que soit le nombre de crafts.", 0.6, 0.7, 0.85, true)
+            EtchebestCookMasterTip:AddLine("Le prix de chaque poste est ajouté une seule fois au coût, quel que soit le nombre de crafts.", 0.6, 0.7, 0.85, true)
         end
-        GameTooltip:Show()
+        EtchebestCookMasterTip:Show()
     end)
-    infoHit:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    infoHit:SetScript("OnLeave", function() EtchebestCookMasterTip:Hide() end)
 
     -- En-têtes
     local head = CreateFrame("Frame", nil, frame, "BackdropTemplate")
-    head:SetPoint("TOPLEFT", 16, -148)
-    head:SetPoint("TOPRIGHT", ROUND and -32 or -26, -148)
+    head:SetPoint("TOPLEFT", 21, -176)
+    head:SetPoint("TOPRIGHT", -39, -176)
     head:SetHeight(22)
     Skin(head, { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, "flat")
     local headLine = head:CreateTexture(nil, "ARTWORK")
@@ -4606,11 +5818,11 @@ local function CreateUI()
         hit:SetScript("OnClick", function() SortBy(key) end)
         hit:SetScript("OnEnter", function(self)
             AnimTo(self, 1)
-            GameTooltip:SetOwner(self, "ANCHOR_TOP")
-            GameTooltip:AddLine("Cliquer pour trier (re-clic : sens inverse)", 0.8, 0.8, 0.8)
-            GameTooltip:Show()
+            EtchebestCookMasterTip:SetOwner(self, "ANCHOR_TOP")
+            EtchebestCookMasterTip:AddLine("Cliquer pour trier (re-clic : sens inverse)", 0.8, 0.8, 0.8)
+            EtchebestCookMasterTip:Show()
         end)
-        hit:SetScript("OnLeave", function(self) AnimTo(self, 0); GameTooltip:Hide() end)
+        hit:SetScript("OnLeave", function(self) AnimTo(self, 0); EtchebestCookMasterTip:Hide() end)
         fs.hit = hit
         PlaceCol(fs, head, key)
         frame.headFS[key] = fs
@@ -4646,12 +5858,12 @@ local function CreateUI()
             OnAccent(function() h.aApply(h, h.aCur or 0) end)
             h:SetScript("OnEnter", function(self)
                 AnimTo(self, 1)
-                GameTooltip:SetOwner(self, "ANCHOR_TOP")
-                GameTooltip:AddLine("Redimensionner les colonnes", 1, 1, 1)
-                GameTooltip:AddLine("Glisser le trait · clic droit : largeur par défaut", 0.7, 0.7, 0.7)
-                GameTooltip:Show()
+                EtchebestCookMasterTip:SetOwner(self, "ANCHOR_TOP")
+                EtchebestCookMasterTip:AddLine("Redimensionner les colonnes", 1, 1, 1)
+                EtchebestCookMasterTip:AddLine("Glisser le trait · clic droit : largeur par défaut", 0.7, 0.7, 0.7)
+                EtchebestCookMasterTip:Show()
             end)
-            h:SetScript("OnLeave", function(self) if not self.drag then AnimTo(self, 0) end; GameTooltip:Hide() end)
+            h:SetScript("OnLeave", function(self) if not self.drag then AnimTo(self, 0) end; EtchebestCookMasterTip:Hide() end)
             h:SetScript("OnMouseDown", function(self, btn)
                 if btn ~= "LeftButton" then return end
                 local L = ColLayout()
@@ -4710,18 +5922,18 @@ local function CreateUI()
     local card
     if ROUND then   -- liste groupée : une carte arrondie derrière les lignes
         card = CreateFrame("Frame", nil, frame, "BackdropTemplate")
-        card:SetPoint("TOPLEFT", 16, -172)
-        card:SetPoint("BOTTOMRIGHT", -32, 38)
+        card:SetPoint("TOPLEFT", 21, -200)
+        card:SetPoint("BOTTOMRIGHT", -39, 47)
         if not Hooks.fx then Skin(card, C.bg, C.bg, "s") end   -- invisible : les cartes sont par ligne
     end
     local sf = CreateFrame("ScrollFrame", nil, frame)
-    sf:SetPoint("TOPLEFT", 16, ROUND and -178 or -172)
-    sf:SetPoint("BOTTOMRIGHT", ROUND and -32 or -26, ROUND and 44 or 14)
+    sf:SetPoint("TOPLEFT", 21, -205)
+    sf:SetPoint("BOTTOMRIGHT", -39, 52)
     frame.hint = Label(frame, 10, C.muted, "LEFT")
-    frame.hint:SetPoint("BOTTOMLEFT", 18, 16)
+    frame.hint:SetPoint("BOTTOMLEFT", 21, 13)
     frame.hint:SetText("Clic : ouvrir la recette   ·   Maj + clic : lien de l'objet   ·   Clic droit : liste de courses")
     local content = CreateFrame("Frame", nil, sf)
-    content:SetSize((DB.width or 810) - 42, 1)
+    content:SetSize((DB.width or 810) - 60, 1)
     sf:SetScript("OnSizeChanged", function(_, w)
         Hooks.LayoutScan()
         content:SetWidth(math.max(1, w))
@@ -4732,13 +5944,13 @@ local function CreateUI()
 
     local bar = CreateFrame("Slider", nil, frame, "BackdropTemplate")
     bar:SetOrientation("VERTICAL")
-    bar:SetPoint("TOPRIGHT", ROUND and -18 or -14, ROUND and -172 or -172)
+    bar:SetPoint("TOPRIGHT", -21, -205)
     bar:SetPoint("BOTTOMRIGHT", ROUND and -18 or -14, ROUND and 16 or 14)
     bar:SetWidth(ROUND and 8 or 4)
     Skin(bar, { 1, 1, 1, 0.04 }, { 0, 0, 0, 0 }, "flat")
     bar:SetThumbTexture(FLAT)
     local thumb = bar:GetThumbTexture()
-    if Hooks.fx then bar:SetWidth(5); bar:SetPoint("BOTTOMRIGHT", -18, 38) end
+    if Hooks.fx then bar:SetWidth(5); bar:SetPoint("BOTTOMRIGHT", -21, 52) end
     thumb:SetSize(Hooks.fx and 5 or ROUND and 8 or 4, 40); thumb:SetColorTexture(C.accent[1], C.accent[2], C.accent[3], 0.55)
     bar:SetMinMaxValues(0, 0); bar:SetValueStep(1); bar:SetValue(0)
     bar:SetScript("OnValueChanged", function(_, v) sf:SetVerticalScroll(v) end)
@@ -4832,10 +6044,10 @@ local function CreateUI()
         if not ROUND then sth:SetColorTexture(AR()) end
         thumb:SetColorTexture(C.accent[1], C.accent[2], C.accent[3], (Hooks.fx and 0.8 or 0.55) + (Hooks.fx and 0.2 or 0.4) * (bar.hv.aCur or 0))
     end)
-    frame.listWidgets = { frame.hint, frame.dlAuc, frame.dlTSM, frame.profBtn, lines, card or btnTSM, btnTSM, btnAuc, chk, lbl, eb, lbl2, eb2, btnRef, frame.stamp, frame.info, infoHit, head, sf, bar, frame.empty }
+    frame.listWidgets = { frame.hint, frame.search, frame.dlAuc, frame.dlTSM, frame.profBtn, lines, card or btnTSM, btnTSM, btnAuc, chk, lbl, eb, lbl2, eb2, btnRef, frame.stamp, frame.info, infoHit, head, sf, bar, frame.empty }
     if Hooks.fx then
         local w = frame.listWidgets
-        w[#w + 1] = Hooks.FxPanel(frame, 12, -146, -28, 38)
+        w[#w + 1] = Hooks.FxPanel(frame, 21, -171, -34, 47)
         local foot = frame:CreateTexture(nil, "BACKGROUND", nil, -3)
         foot:SetTexture(FLAT); PaintTex(foot, 1, 1, 1, 0.08); NoSnap(foot)
         foot:SetPoint("BOTTOMLEFT", 1, 34); foot:SetPoint("BOTTOMRIGHT", -1, 34); foot:SetHeight(1)
@@ -4899,12 +6111,12 @@ local function MakeDockTab(name, parent)
     b:SetScript("OnClick", ToggleMain)
     b:SetScript("OnEnter", function(self)
         AnimTo(self, 1)
-        GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-        GameTooltip:AddLine("Etchebest CookMaster", AR())
-        GameTooltip:AddLine("Ouvrir / fermer l'addon et la liste de courses", 1, 1, 1)
-        GameTooltip:Show()
+        EtchebestCookMasterTip:SetOwner(self, "ANCHOR_BOTTOM")
+        EtchebestCookMasterTip:AddLine("Etchebest CookMaster", AR())
+        EtchebestCookMasterTip:AddLine("Ouvrir / fermer l'addon et la liste de courses", 1, 1, 1)
+        EtchebestCookMasterTip:Show()
     end)
-    b:SetScript("OnLeave", function(self) AnimTo(self, 0); GameTooltip:Hide() end)
+    b:SetScript("OnLeave", function(self) AnimTo(self, 0); EtchebestCookMasterTip:Hide() end)
     return b
 end
 
@@ -4938,8 +6150,8 @@ end
 ---------------------------------------------------------------------
 local shop = { lines = {} }
 local AttachAHLauncher
-local ROW_H, HEAD_H = 38, 26
-local SHOP_W = 300
+local ROW_H, HEAD_H = 34, 26
+local SHOP_W = 322
 local ShopRefresh
 
 Hooks.AHOpen = function()
@@ -5016,6 +6228,7 @@ Hooks.ScanComponents = function(targets, retried)
     if not AHFrame() then Chat("ouvre l'hôtel des ventes d'abord."); return end
     local A = Auctionator and Auctionator.API and Auctionator.API.v1
     if not A or not A.MultiSearchExact then Chat("Auctionator introuvable : scan impossible."); return end
+    Hooks.live = nil   -- Auctionator va relire ces prix
     local names, pending = (targets or Hooks.ScanTargets)()
     if targets and pending > 0 and not retried then   -- on laisse une seconde au jeu pour charger les noms
         C_Timer.After(1, function() Hooks.ScanComponents(targets, true) end)
@@ -5094,18 +6307,18 @@ local function GetShopLine(i)
     l.aApply = function(self, t) self.hl:SetAlpha(t) end
 
     l.icon = l:CreateTexture(nil, "ARTWORK")
-    l.icon:SetSize(28, 28); l.icon:SetPoint("LEFT", 4, 0)
+    l.icon:SetSize(21, 21); l.icon:SetPoint("LEFT", 5, 0)
     l.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
-    l.name = Label(l, 11, C.text, "LEFT")
-    l.name:SetPoint("TOPLEFT", 38, -5); l.name:SetPoint("RIGHT", l, "RIGHT", -80, 0)
+    l.name = Label(l, 13, C.text, "LEFT")
+    l.name:SetPoint("TOPLEFT", 34, -3); l.name:SetPoint("RIGHT", l, "RIGHT", -80, 0)
     l.name:SetWordWrap(false)
     l.sub = Label(l, 9, C.muted, "LEFT")
-    l.sub:SetPoint("TOPLEFT", 38, -21); l.sub:SetPoint("RIGHT", l, "RIGHT", -4, 0)
+    l.sub:SetPoint("TOPLEFT", 34, -20); l.sub:SetPoint("RIGHT", l, "RIGHT", -4, 0)
     l.sub:SetWordWrap(false)
-    l.cost = Label(l, 10, C.text, "RIGHT")
-    l.cost:SetPoint("TOPRIGHT", -6, -6)
+    l.cost = Label(l, 13, C.text, "RIGHT")
+    l.cost:SetPoint("TOPRIGHT", -5, -3)
 
-    l.head = Label(l, 12, C.accent, "LEFT")
+    l.head = Label(l, 13, C.accent, "LEFT")
     OnAccent(function() l.head:SetTextColor(unpack(C.accent)) end)
     l.head:SetPoint("LEFT", 8, 0); l.head:SetPoint("RIGHT", l, "RIGHT", -28, 0)
     l.head:SetWordWrap(false)
@@ -5121,11 +6334,11 @@ local function GetShopLine(i)
     l.del.aApply = function(self, t) self.t:SetTextColor(Mix({ 0.9, 0.25, 0.2, 1 }, { 1, 0.6, 0.55, 1 }, t)) end
     l.del:SetScript("OnEnter", function(self)
         AnimTo(self, 1)
-        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:AddLine("Retirer cette recette de la liste", 1, 1, 1)
-        GameTooltip:Show()
+        EtchebestCookMasterTip:SetOwner(self, "ANCHOR_RIGHT")
+        EtchebestCookMasterTip:AddLine("Retirer cette recette de la liste", 1, 1, 1)
+        EtchebestCookMasterTip:Show()
     end)
-    l.del:SetScript("OnLeave", function(self) AnimTo(self, 0); GameTooltip:Hide() end)
+    l.del:SetScript("OnLeave", function(self) AnimTo(self, 0); EtchebestCookMasterTip:Hide() end)
 
     l:SetScript("OnClick", function(self)
         if self.kind ~= "line" then return end
@@ -5141,17 +6354,17 @@ local function GetShopLine(i)
     end)
     l:SetScript("OnEnter", function(self)
         if self.kind ~= "line" then return end
-        GameTooltip:SetOwner(self, "ANCHOR_LEFT")
-        GameTooltip:AddLine(ItemName(self.itemID), 1, 1, 1)
-        GameTooltip:AddDoubleLine("Nécessaire", tostring(self.need), 0.7, 0.7, 0.7, 1, 1, 1)
-        GameTooltip:AddDoubleLine("Déjà possédé (sacs + banque)", tostring(self.have), 0.7, 0.7, 0.7, 1, 1, 1)
-        GameTooltip:AddDoubleLine("Reste à acheter", tostring(self.remaining), 0.7, 0.7, 0.7, 0.4, 1, 0.4)
-        GameTooltip:AddLine(" ")
-        GameTooltip:AddLine("Clic : chercher " .. self.buyQty .. " dans Auctionator", 0.6, 0.6, 0.66)
-        GameTooltip:AddLine("Maj+clic : lier l'objet", 0.6, 0.6, 0.66)
-        GameTooltip:Show()
+        EtchebestCookMasterTip:SetOwner(self, "ANCHOR_LEFT")
+        EtchebestCookMasterTip:AddLine(ItemName(self.itemID), 1, 1, 1)
+        EtchebestCookMasterTip:AddDoubleLine("Nécessaire", tostring(self.need), 0.7, 0.7, 0.7, 1, 1, 1)
+        EtchebestCookMasterTip:AddDoubleLine("Déjà possédé (sacs + banque)", tostring(self.have), 0.7, 0.7, 0.7, 1, 1, 1)
+        EtchebestCookMasterTip:AddDoubleLine("Reste à acheter", tostring(self.remaining), 0.7, 0.7, 0.7, 0.4, 1, 0.4)
+        EtchebestCookMasterTip:AddLine(" ")
+        EtchebestCookMasterTip:AddLine("Clic : chercher " .. self.buyQty .. " dans Auctionator", 0.6, 0.6, 0.66)
+        EtchebestCookMasterTip:AddLine("Maj+clic : lier l'objet", 0.6, 0.6, 0.66)
+        EtchebestCookMasterTip:Show()
     end)
-    l:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    l:SetScript("OnLeave", function() EtchebestCookMasterTip:Hide() end)
     l:HookScript("OnEnter", function(self) if self.kind == "line" then AnimTo(self, 1) end end)
     l:HookScript("OnLeave", function(self) AnimTo(self, 0) end)
     shop.lines[i] = l
@@ -5256,15 +6469,15 @@ local function CreateShop()
     if ROUND then   -- même en-tête que la fenêtre principale
         band:Hide(); mark:Hide()
         SetFontSafe(title, 17, "", true)
-        title:ClearAllPoints(); title:SetPoint("TOPLEFT", 16, -11)
+        title:ClearAllPoints(); title:SetPoint("TOPLEFT", 13, -11)
         title:SetText(Hooks.fx and ("Etchebest |cff" .. AccentHex() .. "CookMaster|r") or "Etchebest CookMaster")
-        sub:ClearAllPoints(); sub:SetPoint("TOPLEFT", 16, -34)
+        sub:ClearAllPoints(); sub:SetPoint("TOPLEFT", 13, -34)
         sub:SetText("la liste de courses")
     end
 
     local closeX = FlatButton(f, 20, 18, "×")
     closeX:SetPoint("TOPRIGHT", -8, -9)
-    if ROUND then closeX:SetSize(24, 24); closeX:ClearAllPoints(); closeX:SetPoint("TOPRIGHT", -12, -11) end
+    if ROUND then closeX:SetSize(24, 24); closeX:ClearAllPoints(); closeX:SetPoint("TOPRIGHT", -13, -11) end
     SetFontSafe(closeX.text, 16)
     closeX.aApply = function(self, t)   -- même croix rouge que la fenêtre principale
         self:SetBackdropBorderColor(Mix({ 0.62, 0.20, 0.20, 1 }, { 0.95, 0.32, 0.32, 1 }, t))
@@ -5275,41 +6488,41 @@ local function CreateShop()
     Hooks.FxClose(closeX)
     closeX:SetScript("OnClick", function() DB.showShop = false; Hooks.ShopApply(); if frame and frame.chkShop then frame.chkShop:SetChecked(false) end end)
     closeX:SetScript("OnEnter", function(self)
-        GameTooltip:SetOwner(self, "ANCHOR_LEFT")
-        GameTooltip:AddLine("Fermer la liste de courses", 1, 1, 1)
-        GameTooltip:AddLine("Pour la rouvrir : case « Liste de courses » de l'en-tête.", 0.75, 0.75, 0.75, true)
-        GameTooltip:Show()
+        EtchebestCookMasterTip:SetOwner(self, "ANCHOR_LEFT")
+        EtchebestCookMasterTip:AddLine("Fermer la liste de courses", 1, 1, 1)
+        EtchebestCookMasterTip:AddLine("Pour la rouvrir : case « Liste de courses » de l'en-tête.", 0.75, 0.75, 0.75, true)
+        EtchebestCookMasterTip:Show()
     end)
-    closeX:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    closeX:SetScript("OnLeave", function() EtchebestCookMasterTip:Hide() end)
     f:SetScript("OnMouseUp", function(_, button)
         if button == "RightButton" then DB.showShop = false; Hooks.ShopApply(); if frame and frame.chkShop then frame.chkShop:SetChecked(false) end end
     end)
     local clear = FlatButton(f, 46, 18, "Vider")
-    clear:SetPoint("RIGHT", closeX, "LEFT", -6, 0)
+    clear:SetPoint("RIGHT", closeX, "LEFT", -5, 0)
     if ROUND then clear:SetHeight(24) end
     SetFontSafe(clear.text, 10)
     clear:SetScript("OnClick", function() wipe(DB.shopping); ShopRefresh() end)
 
     shop.progress = Label(f, 10, C.text, "LEFT")
-    shop.progress:SetPoint("TOPLEFT", 12, -62)
-    shop.progress:SetPoint("RIGHT", f, "RIGHT", -10, 0)
+    shop.progress:SetPoint("TOPLEFT", 13, -62)
+    shop.progress:SetPoint("RIGHT", f, "RIGHT", -13, 0)
     shop.progress:SetWordWrap(false)
 
     local barBg = f:CreateTexture(nil, "ARTWORK")
     barBg:SetColorTexture(1, 1, 1, 0.07)
-    barBg:SetPoint("TOPLEFT", 12, -78); barBg:SetPoint("TOPRIGHT", -12, -78); barBg:SetHeight(3)
+    barBg:SetPoint("TOPLEFT", 13, -81); barBg:SetPoint("TOPRIGHT", -13, -81); barBg:SetHeight(3)
     shop.barFill = f:CreateTexture(nil, "OVERLAY")
     shop.barFill:SetColorTexture(AR())
     OnAccent(function()
         mark:SetColorTexture(AR()); shop.barFill:SetColorTexture(AR())
         if Hooks.fx or not ROUND then title:SetText("Etchebest |cff" .. AccentHex() .. "CookMaster|r") end
     end)
-    shop.barFill:SetPoint("TOPLEFT", 12, -78); shop.barFill:SetHeight(3)
+    shop.barFill:SetPoint("TOPLEFT", 13, -81); shop.barFill:SetHeight(3)
     shop.barFill:Hide()
 
     local sf = CreateFrame("ScrollFrame", nil, f)
-    sf:SetPoint("TOPLEFT", 8, -88)
-    sf:SetPoint("BOTTOMRIGHT", -8, 10)
+    sf:SetPoint("TOPLEFT", 8, -92)
+    sf:SetPoint("BOTTOMRIGHT", -8, 8)
     local content = CreateFrame("Frame", nil, sf)
     content:SetSize(SHOP_W - 16, 1)
     sf:SetScrollChild(content)
@@ -5484,14 +6697,14 @@ local function CreateMinimapButton()
     end
     b:SetScript("OnEnter", function(self)
         AnimTo(self, 1)
-        GameTooltip:SetOwner(self, "ANCHOR_LEFT")
-        GameTooltip:AddLine("Etchebest CookMaster", AR())
-        GameTooltip:AddLine("Clic gauche : ouvrir / fermer", 1, 1, 1)
-        GameTooltip:AddLine("Clic droit : options", 1, 1, 1)
-        GameTooltip:AddLine("Glisser : déplacer le bouton", 0.6, 0.6, 0.65)
-        GameTooltip:Show()
+        EtchebestCookMasterTip:SetOwner(self, "ANCHOR_LEFT")
+        EtchebestCookMasterTip:AddLine("Etchebest CookMaster", AR())
+        EtchebestCookMasterTip:AddLine("Clic gauche : ouvrir / fermer", 1, 1, 1)
+        EtchebestCookMasterTip:AddLine("Clic droit : options", 1, 1, 1)
+        EtchebestCookMasterTip:AddLine("Glisser : déplacer le bouton", 0.6, 0.6, 0.65)
+        EtchebestCookMasterTip:Show()
     end)
-    b:SetScript("OnLeave", function(self) AnimTo(self, 0); GameTooltip:Hide() end)
+    b:SetScript("OnLeave", function(self) AnimTo(self, 0); EtchebestCookMasterTip:Hide() end)
     state.mini = b
     MinimapPlace()
     b:SetShown(not DB.minimapHide)
@@ -5553,7 +6766,7 @@ ev:SetScript("OnEvent", function(_, event, arg1, arg2, arg3)
                 DB.theme = "fojji"; DB.accent = nil; DB.accentPreset = nil
             end
             ApplyTheme(DB.theme)
-            if ROUND then Hooks.SetRowH(38, 44) end
+            if ROUND then Hooks.SetRowH(34, 47) end
             if type(DB.accent) == "table" and DB.accent[1] then
                 SetTint(DB.accent[1], DB.accent[2], DB.accent[3], DB.accentPreset)
             end

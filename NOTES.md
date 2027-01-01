@@ -1,4 +1,3 @@
-- Casino : trois jeux au choix (Lumière, Bande, Rouleaux), qui ne montrent que les compos possibles de l'objet ; un gros lot n'est plus plus long qu'un petit
-- Casino : ambiance néon, cadre « Tes gains » avec compteur, meilleur coup et table des lots reliée à la machine ; mode BONUS doré
-- Acheter : avec des niveaux choisis, le scan ne lit que ces niveaux
-- Acheter : case « Auto », qui relance le scan toutes les 15 secondes tant que rien n'est rentable et prévient avec un son (l'achat reste toujours un clic)
+- Recettes : la liste n'est plus vide quand TSM n'a pas de données de ventes ; le filtre « Vendus/jour min » est alors ignoré et l'addon le dit
+- Recettes : si tes filtres cachent tout, le message explique lequel baisser
+- Acheter : le scan auto repart après 5 secondes quand tu cherches les bleus sans les verts

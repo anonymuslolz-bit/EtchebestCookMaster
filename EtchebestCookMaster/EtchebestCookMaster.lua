@@ -358,6 +358,7 @@ Hooks.BuildReport = function()
     A("Métier affiché", state.profName)
     A("Cuisine / proc", tostring(state.isCooking) .. " / " .. tostring(state.useProc))
     A("Recettes listées", state.list and #state.list or 0)
+    A("Filtre vendus/jour", string.format("min. %s, ventes connues de TSM pour %s recettes sur %s, %s masquées (+ %s par les options)", tostring(DB.minSold), tostring(state.soldN), tostring(state.soldAsk), tostring(state.hidden), tostring(state.hiddenFilter)))
     local names = {}
     for _, p in ipairs(Hooks.ListProfessions and Hooks.ListProfessions() or {}) do names[#names + 1] = p.name .. "(" .. tostring(p.line) .. ")" end
     A("Métiers trouvés", #names > 0 and table.concat(names, ", ") or "aucun")
@@ -747,16 +748,34 @@ local function Compute()
     local cut = AHCut()
     local hidden, hiddenFilter = 0, 0
 
+    -- Ventes par jour : si TSM n'en connaît aucune pour tout le métier (données régionales absentes), le filtre est ignoré
+    -- au lieu de cacher toutes les recettes
+    local solds, schs = {}, {}
+    state.soldN, state.soldAsk = 0, 0
+    for _, id in ipairs(ids) do
+        local info = C_TradeSkillUI.GetRecipeInfo(id)
+        if info and (info.learned or DB.showUnlearned) then
+            local sch = C_TradeSkillUI.GetRecipeSchematic(id, false)
+            schs[id] = sch
+            if sch and sch.outputItemID then
+                state.soldAsk = state.soldAsk + 1
+                solds[id] = GetSoldPerDay(sch.outputItemID)
+                if solds[id] then state.soldN = state.soldN + 1 end
+            end
+        end
+    end
+    local canSold = state.soldN > 0
+
     for _, id in ipairs(ids) do
         local info = C_TradeSkillUI.GetRecipeInfo(id)
         local stRecipe = info and info.name and stations[info.name:lower()]
         if info and (info.learned or DB.showUnlearned) then
             -- un poste de travail compté dans le coût des autres recettes reste affiché, quels que soient les filtres
             local isStation = stRecipe and not stRecipe.off or false
-            local sch = C_TradeSkillUI.GetRecipeSchematic(id, false)
+            local sch = schs[id]
             local hasOut = sch and sch.outputItemID
-            local sold = hasOut and GetSoldPerDay(sch.outputItemID) or nil
-            local filtered = not query and not isStation and hasOut and DB.minSold > 0 and TSM_API and (not sold or sold < DB.minSold)
+            local sold = solds[id]
+            local filtered = not query and not isStation and hasOut and DB.minSold > 0 and canSold and (not sold or sold < DB.minSold)
             if filtered then
                 hidden = hidden + 1
             elseif hasOut then
@@ -1714,7 +1733,11 @@ Refresh = function()
     UpdateHeads()
     state.list = list
     frame.empty:SetShown(#list == 0)
-    frame.empty:SetText(state.search and "Aucune recette trouvée dans ce métier." or "Choisis un métier avec le bouton « Métier », puis clique sur Actualiser.")
+    frame.empty:SetText(state.search and "Aucune recette trouvée dans ce métier." 
+        or (state.hidden or 0) + (state.hiddenFilter or 0) > 0 and string.format("%d recette%s masquée%s par tes filtres.\n\n%s", state.hidden + state.hiddenFilter,
+            state.hidden + state.hiddenFilter > 1 and "s" or "", state.hidden + state.hiddenFilter > 1 and "s" or "",
+            state.hidden > 0 and "Baisse « Vendus/jour min » en haut (0 = tout afficher)." or "Regarde les filtres dans l'onglet Options.")
+        or "Choisis un métier avec le bouton « Métier », puis clique sur Actualiser.")
     if state.searchWait and state.search and (state.searchTry or 0) < 3 then   -- noms d'objets en cours de chargement
         state.searchTry = (state.searchTry or 0) + 1
         C_Timer.After(0.8, function() if state.search then Refresh() end end)
@@ -1770,7 +1793,9 @@ Refresh = function()
     if state.search then
         info = string.format("%d recette%s trouvée%s · filtres ignorés pendant la recherche", #list, #list > 1 and "s" or "", #list > 1 and "s" or "")
     elseif DB.minSold > 0 then
-        if TSM_API then
+        if TSM_API and (state.soldN or 0) == 0 and (state.soldAsk or 0) > 0 then
+            info = info .. " · |cffffb35cfiltre ventes/jour ignoré : TSM n'a pas ces données|r"
+        elseif TSM_API then
             info = info .. string.format(" · filtre : min. %d vendus/jour (%d masquée%s)",
                 DB.minSold, state.hidden or 0, (state.hidden or 0) > 1 and "s" or "")
         else
@@ -3260,6 +3285,9 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
     -- Qualités cochées ; et parmi elles, celles que le scan en mémoire ne contient pas encore
     AS.have = {}
     local QN = { [2] = { "vert", "Uncommon" }, [3] = { "bleu", "Rare" }, [4] = { "violet", "Epic" } }
+    -- Attente du scan automatique : 5 s pour les bleus, 15 s dès que les verts sont cochés (bien plus d'annonces à lire)
+    function AS.Gap() return DB.deQ3 and not DB.deQ2 and 5 or 15 end
+    function AS.MaxAuto() return 1200 / AS.Gap() end   -- environ 20 minutes d'attente cumulée
     function AS.On() local t = {}; for q = 2, 4 do if DB["deQ" .. q] then t[#t + 1] = q end end return t end
     function AS.Missing() local t = {}; for q = 2, 4 do if DB["deQ" .. q] and not AS.have[q] then t[#t + 1] = q end end return t end
     function AS.Names(t, sep) local o = {}; for _, q in ipairs(t) do o[#o + 1] = QN[q][1] .. "s" end return table.concat(o, sep or " et ") end
@@ -3375,7 +3403,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
     end
     local function ScanStop(state, msg)
         AS.state, AS.pending, AS.waiting = state or "idle", nil, nil
-        AS.autoAt = GetTime() + (msg and 60 or 15)   -- scan automatique : pause plus longue après un souci ou une autre recherche
+        AS.autoAt = GetTime() + (msg and 60 or AS.Gap())   -- scan automatique : pause plus longue après un souci ou une autre recherche
         AS.Bar()
         tick:SetScript("OnUpdate", nil)
         if msg then Chat(msg) end
@@ -3621,16 +3649,15 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         RefreshDez()
     end
 
-    -- Scan automatique : 15 s après la fin d'un scan sans rien de rentable, on relance. L'achat reste toujours un clic.
-    -- S'arrête dès qu'une annonce apparaît, reprend quand la liste est vide, et fait une pause après 80 scans pour rien
-    AS.MAXAUTO = 80
+    -- Scan automatique : 15 s (5 s pour les bleus seuls) après la fin d'un scan sans rien de rentable, on relance. L'achat reste toujours un clic.
+    -- S'arrête dès qu'une annonce apparaît, reprend quand la liste est vide, et fait une pause après 80 scans pour rien (240 pour les bleus seuls)
     function AS.AutoWhy()   -- nil si l'automatique peut tourner, sinon la raison
         local S = state.deSess
         if not DB.deAuto then return "off" end
         if not S or not Hooks.AHOpen() or dv.view ~= "buy" or DB.tab ~= "de" or not frame:IsShown() then return "pause" end
         if #AS.On() == 0 then return "pause" end
         if S.spent >= S.budget then return "budget" end
-        if (AS.autoN or 0) >= AS.MAXAUTO then return "max" end
+        if (AS.autoN or 0) >= AS.MaxAuto() then return "max" end
     end
     function AS.Auto()
         C_Timer.After(1, AS.Auto)
@@ -3664,7 +3691,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         local why = AS.AutoWhy()
         if why == "off" or why == "pause" or Scanning() then return "" end
         if why == "budget" then return "\n\nScan auto arrêté : budget de la session atteint." end
-        if why == "max" then return "\n\nScan auto en pause après " .. AS.MAXAUTO .. " scans sans rien trouver. Clique sur « Rescanner » pour reprendre." end
+        if why == "max" then return "\n\nScan auto en pause après " .. AS.MaxAuto() .. " scans sans rien trouver. Clique sur « Rescanner » pour reprendre." end
         return string.format("\n\nScan auto : prochain scan dans %d s.", math.max(0, math.ceil((AS.autoAt or 0) - GetTime())))
     end
     C_Timer.After(1, AS.Auto)
@@ -5374,7 +5401,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         ab:HookScript("OnEnter", function(self)
             local T = EtchebestCookMasterTip
             T:SetOwner(self, "ANCHOR_BOTTOM"); T:AddLine("Scan automatique", 1, 1, 1)
-            T:AddLine("Tant que rien n'est rentable, le scan repart tout seul 15 secondes après le précédent, avec tes niveaux et tes qualités.", 0.8, 0.8, 0.8, true)
+            T:AddLine("Tant que rien n'est rentable, le scan repart tout seul après le précédent, avec tes niveaux et tes qualités : 5 secondes si tu cherches les bleus sans les verts, 15 secondes sinon.", 0.8, 0.8, 0.8, true)
             T:AddLine("Le son de gros gain du Casino te prévient dès qu'une annonce rentable apparaît, et le scan s'arrête. Il reprend quand la liste est vide. Rien n'est jamais acheté sans ton clic. Son volume se règle dans le Casino.", 0.8, 0.8, 0.8, true)
             T:AddLine("Garde l'hôtel des ventes et cette page ouverts. Une recherche faite ailleurs à l'HV sera interrompue.", 1, 0.7, 0.36, true)
             T:Show()
@@ -5997,6 +6024,7 @@ local function CreateUI()
         EtchebestCookMasterTip:SetOwner(self, "ANCHOR_BOTTOM")
         EtchebestCookMasterTip:AddLine("Taux de vente minimum", 1, 1, 1)
         EtchebestCookMasterTip:AddLine("Cache les objets vendus moins de X fois par jour (moyenne région TSM). 0 = pas de filtre.", 0.8, 0.8, 0.8, true)
+        EtchebestCookMasterTip:AddLine("Ce chiffre vient toujours de TSM, même avec les prix d'Auctionator, qui ne le donne pas. Il faut l'application TSM sur l'ordinateur pour le tenir à jour.", 1, 0.7, 0.36, true)
         EtchebestCookMasterTip:Show()
     end)
     eb2:HookScript("OnLeave", function() EtchebestCookMasterTip:Hide() end)

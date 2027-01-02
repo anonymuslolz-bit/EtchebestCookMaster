@@ -32,6 +32,7 @@ local DEFAULTS = {
     opacity = 97,             -- opacité du fond, en %
     tab = "list",             -- onglet ouvert : "list" | "journal" | "options"
     animations = true,        -- animations au survol
+    ranks = true,             -- rangs S à E devant les recettes et les annonces
     minimapHide = false,      -- bouton de la minimap
     minimapAngle = 3.93,      -- position du bouton sur le pourtour de la minimap (radians)
     dockTrade = "in",         -- onglet dans la fenêtre du métier : "in" (barre du haut) | "above" (au-dessus)
@@ -60,6 +61,7 @@ local DEFAULTS = {
     deQ4 = false,          -- ... épiques
     deOnly = false,        -- ... seulement ceux à désenchanter
     deMinSold = 1,         -- ventes par jour minimum (TSM, région) pour compter l'HV
+    deKey = false,         -- achat pour dez : touche « Acheter le suivant » (false = aucune)
     deAuto = false,        -- achat pour dez : relancer le scan tout seul tant que rien n'est rentable
     deMargin = 20,         -- achat pour dez : marge minimum, en %
     deMaxPrice = 5,        -- ... prix maximum par objet, en or
@@ -70,6 +72,14 @@ local DEFAULTS = {
     deNexus = false,       -- ... compter la petite chance de cristal de nexus des objets bleus
     deScanN = {},          -- ... taille du dernier scan par qualités, pour la barre de progression
     deBuys = {},           -- ... achats confirmés (servira au bilan)
+    sales = {},            -- toutes les ventes HV encaissées au courrier : { t, id, name, n, net }
+    owned = {},            -- mes enchères en cours, par personnage : { t, l = { { id, n, u, aid, left } } }
+    sellDur = 2,           -- onglet Vendre : durée des enchères, 1 = 12 h, 2 = 24 h, 3 = 48 h
+    bagTip = true,         -- infobulle des objets de mes sacs : dez, HV ou PNJ
+    hist = {},             -- ventes et achats HV repris de TSM : { t, vente ?, id, n, total }
+    rec = {},              -- recettes apprises, par objet fabriqué : { nom, quantité, { compo, quantité, ... } }
+    histT = {},            -- dernière date reprise, par royaume
+    bilOff = {},           -- objets à ne pas compter dans le Bilan
     deIgnore = {},         -- objets ignorés : { [itemID] = lien }
     vendorSeen = {},       -- prix PNJ appris en visitant les marchands
 }
@@ -346,6 +356,7 @@ Hooks.BuildReport = function()
     local ver, build, bdate, toc = "?", "?", "?", "?"
     if GetBuildInfo then ver, build, bdate, toc = GetBuildInfo() end
     A("Client", tostring(ver) .. " build " .. tostring(build) .. " (" .. tostring(bdate) .. ") interface " .. tostring(toc))
+    if Hooks.FontCheck then local bad, all = Hooks.FontCheck(); A("Police", string.format("%d textes, %d pas encore dans la bonne police", all, bad)) end
     A("Langue", GetLocale and GetLocale() or "?")
     A("Thème", tostring(DB.theme) .. " / accent=" .. (type(DB.accent) == "table" and "oui" or "non") .. " / préréglage=" .. tostring(DB.accentPreset)
         .. " / arc-en-ciel=" .. tostring(DB.rainbow))
@@ -362,6 +373,14 @@ Hooks.BuildReport = function()
     local names = {}
     for _, p in ipairs(Hooks.ListProfessions and Hooks.ListProfessions() or {}) do names[#names + 1] = p.name .. "(" .. tostring(p.line) .. ")" end
     A("Métiers trouvés", #names > 0 and table.concat(names, ", ") or "aucun")
+    local nr = 0
+    for _ in pairs(DB.rec or {}) do nr = nr + 1 end
+    local jc = DB.journal and DB.journal.crafts or {}
+    A("Crafts notés", #jc .. ", recettes connues " .. nr)
+    for i = #jc, math.max(1, #jc - 7), -1 do
+        local c = jc[i]
+        L[#L + 1] = string.format("  %s  %d x %s (%s objets), composants %d, dont estimé %d", date("%d/%m %H:%M", c.t), c.casts or 0, ItemName(c.out), tostring(c.units), math.floor(c.cost or 0), math.floor(c.est or 0))
+    end
     A("Fenêtre métier ouverte", Hooks.TradeShown and tostring(Hooks.TradeShown()) or "?")
     A("Hôtel des ventes ouvert", (_G.AuctionHouseFrame and _G.AuctionHouseFrame:IsShown()) and true or false)
     if Hooks.DezScan then
@@ -535,6 +554,11 @@ local function IndexRecipes()
                 name = info.name, outID = sch.outputItemID, reagents = rs, prof = prof,
                 yield = (((sch.quantityMin or 1) + (sch.quantityMax or 1)) / 2) * mult,
             }
+            if info.learned and #rs > 0 and not (C_TradeSkillUI.IsTradeSkillLinked and C_TradeSkillUI.IsTradeSkillLinked()) then
+                local m = {}
+                for _, r in ipairs(rs) do m[#m + 1] = r.itemID; m[#m + 1] = r.qty end
+                DB.rec[sch.outputItemID] = { info.name, state.recipes[id].yield, m }
+            end
         end
     end
     state.lastIndex = time()
@@ -550,7 +574,7 @@ local function RecordBuy(id, qty, total, src, force)
     st.total = st.total + total
     j.stock[id] = st
     j.buys[#j.buys + 1] = { t = time(), id = id, qty = qty, total = total, src = src or "HV" }
-    while #j.buys > 200 do table.remove(j.buys, 1) end
+    while #j.buys > 2000 do table.remove(j.buys, 1) end
     JournalChanged()
     return true
 end
@@ -605,6 +629,7 @@ local function RecordCraft(spellID)
     p.est = (p.est or 0) + est
     p.name = r.name
     j.prod[r.outID] = p
+    Log(string.format("craft noté : %s, composants %d (estimé %d), %d au total", tostring(r.name), math.floor(cost), math.floor(est), p.crafts))
     JournalChanged()
 end
 
@@ -770,12 +795,12 @@ local function Compute()
         local info = C_TradeSkillUI.GetRecipeInfo(id)
         local stRecipe = info and info.name and stations[info.name:lower()]
         if info and (info.learned or DB.showUnlearned) then
-            -- un poste de travail compté dans le coût des autres recettes reste affiché, quels que soient les filtres
+            -- poste ou outil compté dans le coût des autres recettes : filtré comme le reste, seulement signalé à côté du nom
             local isStation = stRecipe and not stRecipe.off or false
             local sch = schs[id]
             local hasOut = sch and sch.outputItemID
             local sold = solds[id]
-            local filtered = not query and not isStation and hasOut and DB.minSold > 0 and canSold and (not sold or sold < DB.minSold)
+            local filtered = not query and hasOut and DB.minSold > 0 and canSold and (not sold or sold < DB.minSold)
             if filtered then
                 hidden = hidden + 1
             elseif hasOut then
@@ -830,9 +855,8 @@ local function Compute()
                     if (DB.minProfit or 0) > 0 and pf < DB.minProfit * 10000 then keep = false end
                     if (DB.minRoi or 0) > 0 and (e.roi or -1e9) < DB.minRoi then keep = false end
                 end
-                if isStation then keep = true end
                 if query then keep, e.via = Hooks.Match(query, e.name, e.itemID, reagents) end
-                if not query and not isStation and keep and DB.onlyCraftable then
+                if not query and keep and DB.onlyCraftable then
                     for _, rg in ipairs(reagents) do
                         if Owned(rg.itemID) < rg.qty * N then keep = false; break end
                     end
@@ -980,27 +1004,68 @@ local BACKDROP = { bgFile = FLAT, edgeFile = FLAT, edgeSize = 1 }
 
 -- rôle : "body" (défaut), "title" (ou true) ou "num" ; tailles ajustées selon la police
 local ROLES = { body = { FONT_BODY, 0.93 }, title = { FONT_BODY, 0.93 }, num = { FONT_BODY, 0.93 } }
+-- Une police peut ne pas être encore chargée par le jeu à la connexion : SetFont échoue et le texte garde la police de secours.
+-- Tous les textes sont donc retenus, et ceux qui n'ont pas la bonne police sont repris un peu plus tard, puis à l'ouverture.
+local FONTED = setmetatable({}, { __mode = "k" })
+Hooks.FontCheck = function(fix)
+    local want = FONT_BODY:lower():match("([^\\/]+)$")
+    local bad, all = 0, 0
+    for obj, a in pairs(FONTED) do
+        all = all + 1
+        local ok, file = pcall(obj.GetFont, obj)
+        if ok and (type(file) ~= "string" or file:lower():match("([^\\/]+)$") ~= want) then
+            if fix then Hooks.SetFont(obj, a[1], a[2], a[3]); ok, file = pcall(obj.GetFont, obj) end
+            if type(file) ~= "string" or file:lower():match("([^\\/]+)$") ~= want then bad = bad + 1 end
+        end
+    end
+    return bad, all
+end
+Hooks.FontRetry = function()
+    if Hooks.fontWait then return end
+    Hooks.fontWait = true
+    for _, d in ipairs({ 1, 3, 8, 20 }) do C_Timer.After(d, function() Hooks.FontCheck(true); if d == 20 then Hooks.fontWait = nil end end) end
+end
 local function SetFontSafe(obj, size, flags, role)
+    FONTED[obj] = { size, flags, role }
     if role == true then role = "title" end
     local spec = ROLES[role or "body"] or ROLES.body
     size = (size or 11) + 1   -- toute la police de l'addon est agrandie de 1
     local sz = math.max(9, math.floor((size - 1) * spec[2] + 0.5) + 1)
     local ok = obj:SetFont(spec[1], sz, flags or "")
+    if not ok then Hooks.FontRetry() end
     if not ok then ok = obj:SetFont(FONT_INTER, sz, flags or "") end
     if not ok then ok = obj:SetFont(FONT_FALLBACK, size or 11, flags or "") end
     if not ok then obj:SetFont(FONT_FALLBACK2, size or 11, flags or "") end
 end
 
+Hooks.SetFont = SetFontSafe
+
 -- Infobulle propre à l'addon, avec sa police : celle du jeu sert aussi aux autres addons, on n'y touche pas
 do
     local tip = CreateFrame("GameTooltip", "EtchebestCookMasterTip", UIParent, "GameTooltipTemplate")
     _G.EtchebestCookMasterTip = tip
-    local show = tip.Show
+    local show, own = tip.Show, tip.SetOwner
+    -- Trait fin entre deux parties : posé sur une ligne vide, replacé à chaque affichage
+    tip.sepAt, tip.sepT = {}, {}
+    tip.Sep = function(self) self:AddLine(" "); self.sepAt[#self.sepAt + 1] = tonumber(self:NumLines()) or 0 end
+    tip.SetOwner = function(self, ...)
+        for _, t in ipairs(self.sepT) do t:Hide() end
+        wipe(self.sepAt)
+        return own(self, ...)
+    end
     tip.Show = function(self)
         for i = 1, tonumber(self:NumLines()) or 0 do
             for _, side in ipairs({ "TextLeft", "TextRight" }) do
                 local fs = _G["EtchebestCookMasterTip" .. side .. i]
                 if fs then SetFontSafe(fs, i == 1 and 13 or 11) end
+            end
+        end
+        for k, i in ipairs(self.sepAt) do
+            local fs, t = _G["EtchebestCookMasterTipTextLeft" .. i], self.sepT[k]
+            if fs then
+                if not t then t = self:CreateTexture(nil, "ARTWORK"); t:SetColorTexture(1, 1, 1, 0.22); t:SetHeight(1); self.sepT[k] = t end
+                t:ClearAllPoints(); t:SetPoint("LEFT", fs, "LEFT", 0, 0); t:SetPoint("RIGHT", self, "RIGHT", -10, 0)
+                t:Show()
             end
         end
         show(self)   -- après la police : la taille du cadre en dépend
@@ -1152,6 +1217,48 @@ local function FadeIn(w, delay)
     w:SetAlpha(0)
     AnimTo(o, 1, false, delay)
 end
+
+-- Animations à durée fixe : fn(q, k) à chaque image, q adouci et k linéaire, de 0 à 1. Une clé = une seule animation à la fois
+do
+    local run, drv = {}, CreateFrame("Frame")
+    local function Close(a) if a.done then pcall(a.done) end end
+    local function Step(_, dt)
+        dt = math.min(dt or 0.016, 0.05)
+        local keys = {}
+        for k in pairs(run) do keys[#keys + 1] = k end
+        for _, key in ipairs(keys) do
+            local a = run[key]
+            if a then
+                a.t = a.t + dt
+                if a.t >= 0 then
+                    local k = math.min(1, a.t / a.d)
+                    local ok, err = pcall(a.fn, 1 - (1 - k) ^ 3, k)
+                    if not ok then Log("animation " .. key .. " : " .. tostring(err)) end
+                    if (k >= 1 or not ok) and run[key] == a then run[key] = nil; Close(a) end
+                end
+            end
+        end
+        if not next(run) then drv:SetScript("OnUpdate", nil) end
+    end
+    Hooks.Anim = function(key, dur, fn, done, delay)
+        local old = run[key]
+        run[key] = nil
+        if old then Close(old) end
+        local a = { t = -(delay or 0), d = dur, fn = fn, done = done }
+        if not DB or DB.animations == false then pcall(fn, 1, 1); Close(a); return end
+        run[key] = a
+        if not delay then pcall(fn, 0, 0) end
+        drv:SetScript("OnUpdate", Step)
+    end
+    Hooks.AnimOn = function(key) return run[key] ~= nil end
+    -- termine tout de suite les animations dont la clé commence par pre
+    Hooks.AnimEnd = function(pre)
+        for key, a in pairs(run) do
+            if key:sub(1, #pre) == pre then run[key] = nil; pcall(a.fn, 1, 1); Close(a) end
+        end
+    end
+end
+Hooks.Num = function(v) return type(v) == "number" and v == v and v or nil end
 
 local SLICE = { s = { "s", 10 }, l = { "l", 16 }, pill = { "pill", 8 }, fx = { s = { "btn", 8 }, l = { "win", 4 } } }
 -- Couleur de remplissage : l'accent, jamais trop clair pour qu'un texte ou un bouton blanc reste lisible dessus
@@ -1336,6 +1443,17 @@ local function Money(c)
 end
 
 local diffColors = { [0] = "ffff9a50", [1] = "ffffe14d", [2] = "ff5fe05f", [3] = "ffd2d2da" }
+-- Couleur de rareté de l'objet fabriqué ou d'un composant ; blanc tant que le jeu n'a pas chargé sa fiche
+Hooks.rareWait = {}
+Hooks.RareHex = function(id)
+    local q
+    if id and C_Item then
+        if C_Item.GetItemQualityByID then q = C_Item.GetItemQualityByID(id) end
+        if not q and C_Item.GetItemInfo then q = select(3, C_Item.GetItemInfo(id)) end
+        if not q and C_Item.RequestLoadItemDataByID and Hooks.rareWait[id] == nil then Hooks.rareWait[id] = true; C_Item.RequestLoadItemDataByID(id) end   -- demandé une seule fois
+    end
+    return ({ [0] = "ff9d9d9d", [2] = "ff1eff00", [3] = "ff4aa3ff", [4] = "ffc77dff", [5] = "ffff8f38" })[q] or "fff0f0f5"
+end
 
 ---------------------------------------------------------------------
 -- Colonnes et lignes
@@ -1343,7 +1461,15 @@ local diffColors = { [0] = "ffff9a50", [1] = "ffffe14d", [2] = "ff5fe05f", [3] =
 local NAME_X = 30
 local ROW_H = 22
 local ICON_X, ICON_S = 6, 16
-Hooks.SetRowH = function(h, nameX) ROW_H = h; NAME_X = nameX; ICON_X, ICON_S = 13, 21 end
+Hooks.SetRowH = function(h, nameX) ROW_H = h; NAME_X = nameX; ICON_X, ICON_S = 13, 21; Hooks.rankW = 0 end
+-- Décale l'icône et le nom pour laisser la place au rang ; renvoie true si ça a changé
+Hooks.RankCols = function()
+    local w, old = DB.ranks ~= false and 30 or 0, Hooks.rankW or 0
+    Hooks.rankX = ICON_X + w - old - 22
+    if w == old then return false end
+    NAME_X, ICON_X, Hooks.rankW = NAME_X + w - old, ICON_X + w - old, w
+    return true
+end
 -- r = distance au bord droit, w = largeur. Sans proc (tous les métiers sauf la cuisine),
 -- les deux colonnes "proc" disparaissent et les autres s'élargissent.
 local COLS = { "name", "cost", "sell", "sellProc", "profit", "profitProc", "roi" }
@@ -1455,15 +1581,70 @@ local function LinkItem(itemID)
     if insert then insert(link) end
 end
 
+-- L'objet tel que le jeu le décrit, recopié dans notre infobulle (les autres addons n'y ajoutent rien). Renvoie faux si sa fiche manque
+Hooks.ItemLines = function(T, id)
+    local n = 0
+    local function Ok(v) return v ~= nil and not (issecretvalue and issecretvalue(v)) end
+    pcall(function()
+        local d = id and C_TooltipInfo and C_TooltipInfo.GetItemByID and C_TooltipInfo.GetItemByID(id)
+        local sell = Enum.TooltipDataLineType and Enum.TooltipDataLineType.SellPrice
+        for _, l in ipairs(d and d.lines or {}) do
+            local a, b, c, k = l.leftText, l.rightText, l.leftColor, l.rightColor
+            if Ok(l.type) and sell and l.type == sell then
+                if Ok(l.price) and l.price > 0 then T:AddDoubleLine("Prix de vente (PNJ)", Money(l.price), 1, 1, 1, 1, 1, 1); n = n + 1 end
+            elseif Ok(a) and type(a) == "string" and a:find("%S") then
+                local r, g, bl = 1, 1, 1
+                if c and Ok(c.r) then r, g, bl = c.r, c.g, c.b end
+                if Ok(b) and type(b) == "string" and b ~= "" then
+                    local r2, g2, b2 = 1, 1, 1
+                    if k and Ok(k.r) then r2, g2, b2 = k.r, k.g, k.b end
+                    T:AddDoubleLine(a, b, r, g, bl, r2, g2, b2)
+                else T:AddLine(a, r, g, bl, Ok(l.wrapText) and l.wrapText or false) end
+                n = n + 1
+            end
+        end
+    end)
+    return n > 0
+end
+-- Pour un enchanteur : ce que rapporte le désenchantement de l'objet fabriqué
+Hooks.CraftDez = function(T, e)
+    if not (e.itemID and Hooks.IsEnchanter() and Hooks.DezVal) then return end
+    local v, need, rank = Hooks.DezVal(e.itemID)
+    if v == nil then return end   -- pas désenchantable
+    T:Sep()
+    T:AddLine("Si tu le désenchantes", AR())
+    if not v then T:AddLine("Prix des compos inconnu : lance un scan.", 1, 0.5, 0.3); return end
+    for _, l in ipairs(v.lots) do
+        if l[2] > 0 then
+            local _, _, _, _, ic = C_Item.GetItemInfoInstant(l[1])
+            T:AddDoubleLine((ic and "|T" .. ic .. ":14:14:0:0:64:64:5:59:5:59|t " or "") .. "|c" .. Hooks.RareHex(l[1]) .. ItemName(l[1]) .. "|r", string.format("%d %% de chance", l[3] + 0.5), 1, 1, 1, 0.7, 0.7, 0.7)
+        end
+    end
+    local per = v.de * (e.baseQty or 1)
+    T:AddDoubleLine("Valeur du dez (par craft)", Money(per), 0.7, 0.7, 0.7, 1, 1, 1)
+    if not e.missing and e.unitCost then
+        local g = per - e.unitCost
+        T:AddDoubleLine("Profit en le dezant", (g >= 0 and "+" or "") .. Money(g), 0.7, 0.7, 0.7, g >= 0 and 0.29 or 1, g >= 0 and 0.87 or 0.45, g >= 0 and 0.5 or 0.45)
+        if e.profit then
+            local N = math.max(1, DB.crafts or 1)
+            local sell = e.profit / N
+            T:AddDoubleLine("Le mieux", g > sell and "désenchanter" or "vendre à l'HV", 0.7, 0.7, 0.7, AR())
+        end
+    end
+    if need and rank and rank < need then T:AddLine("Enchantement " .. need .. " requis, tu as " .. rank .. ".", 1, 0.5, 0.3) end
+end
+
 local function ShowTooltip(row)
     local e = row.entry
     if not e then return end
     local N = math.max(1, DB.crafts or 1)
     EtchebestCookMasterTip:SetOwner(row, "ANCHOR_RIGHT")
-    EtchebestCookMasterTip:AddLine(e.name, 1, 1, 1)
-    EtchebestCookMasterTip:AddDoubleLine("Crafts calculés", tostring(N), 0.7, 0.7, 0.7, 1, 1, 1)
+    Hooks.tipRow = row
+    local hex = Hooks.RareHex(e.itemID)   -- demande la fiche si elle manque : l'infobulle se complète toute seule ensuite
+    if Hooks.ItemLines(EtchebestCookMasterTip, e.itemID) then EtchebestCookMasterTip:Sep()
+    else EtchebestCookMasterTip:AddLine("|c" .. hex .. e.name .. "|r") end
+    if N > 1 then EtchebestCookMasterTip:AddDoubleLine("Crafts calculés", tostring(N), 0.7, 0.7, 0.7, 1, 1, 1) end
     if e.reagents and #e.reagents > 0 then
-        EtchebestCookMasterTip:AddLine(" ")
         EtchebestCookMasterTip:AddLine("Composants (par craft)", AR())
         local sum = 0
         for _, rg in ipairs(e.reagents) do
@@ -1475,7 +1656,7 @@ local function ShowTooltip(row)
             else
                 right, cr, cg, cb = "prix introuvable", 1, 0.4, 0.4
             end
-            EtchebestCookMasterTip:AddDoubleLine(rg.qty .. "× " .. ItemName(rg.itemID), right, 1, 1, 1, cr, cg, cb)
+            EtchebestCookMasterTip:AddDoubleLine(rg.qty .. "× |c" .. Hooks.RareHex(rg.itemID) .. ItemName(rg.itemID) .. "|r", right, 1, 1, 1, cr, cg, cb)
             if rg.ah and rg.vendor then
                 EtchebestCookMasterTip:AddLine(string.format("    Marchand %s · HV %s  -  moins cher : %s",
                     Money(rg.vendor * rg.qty), Money(rg.ah * rg.qty), rg.src), 0.55, 0.55, 0.6)
@@ -1489,24 +1670,37 @@ local function ShowTooltip(row)
             EtchebestCookMasterTip:AddDoubleLine(lbl, st.charge and Money(st.charge) or "prix introuvable",
                 0.6, 0.7, 0.85, 0.9, 0.9, 0.9)
         end
-        EtchebestCookMasterTip:AddLine(" ")
+        EtchebestCookMasterTip:Sep()
     end
     if N > 1 then EtchebestCookMasterTip:AddDoubleLine("Coût total (" .. N .. " crafts)", Money(e.cost), 0.7, 0.7, 0.7, 1, 1, 1) end
     EtchebestCookMasterTip:AddDoubleLine(N > 1 and "Coût moyen par craft" or "Coût par craft", Money(e.unitCost), 0.7, 0.7, 0.7, 1, 1, 1)
-    EtchebestCookMasterTip:AddDoubleLine("Objets par craft", string.format("%.2f", e.baseQty), 0.7, 0.7, 0.7, 1, 1, 1)
+    if e.baseQty ~= 1 then EtchebestCookMasterTip:AddDoubleLine("Objets par craft", string.format("%.2f", e.baseQty), 0.7, 0.7, 0.7, 1, 1, 1) end
     if state.isCooking then
         EtchebestCookMasterTip:AddDoubleLine("Avec proc", string.format("%.2f", e.baseQty * (1 + DB.cordonChance)),
             0.7, 0.7, 0.7, 0.4, 1, 0.4)
     end
+    local per = N > 1 and " (" .. N .. " crafts)" or ""
+    if e.sell then EtchebestCookMasterTip:AddDoubleLine("Vente" .. per, Money(e.sell), 0.7, 0.7, 0.7, 1, 1, 1) end
+    if e.profit then
+        local function P(l, v) EtchebestCookMasterTip:AddDoubleLine(l .. per, (v >= 0 and "+" or "") .. Money(v), 0.7, 0.7, 0.7, v >= 0 and 0.29 or 1, v >= 0 and 0.87 or 0.45, v >= 0 and 0.5 or 0.45) end
+        P("Profit", e.profit)
+        local rank = not e.missing and Hooks.Rank(e.roi)
+        if rank then EtchebestCookMasterTip:AddDoubleLine("Rang", "|cff" .. Hooks.RANKS[rank] .. rank .. "|r", 0.7, 0.7, 0.7) end
+        if state.isCooking and DB.cordon and e.profitProc then P("Profit avec proc", e.profitProc) end
+    end
     if e.sold then
         EtchebestCookMasterTip:AddDoubleLine("Vendus / jour (région)", string.format("%.1f", e.sold), 0.7, 0.7, 0.7, 1, 1, 1)
+    end
+    if e.learned and diffColors[e.diff or -1] then   -- l'ancienne couleur du nom : chances de monter le métier
+        EtchebestCookMasterTip:AddDoubleLine("Monter le métier", "|c" .. diffColors[e.diff] .. ({ [0] = "toujours", [1] = "souvent", [2] = "rarement", [3] = "plus jamais" })[e.diff] .. "|r", 0.7, 0.7, 0.7)
     end
     if e.stations and #e.stations > 0 then
         EtchebestCookMasterTip:AddLine("Poste de travail requis : son prix est ajouté une seule fois au coût, quel que soit le nombre de crafts.", 0.6, 0.7, 0.85, true)
     end
+    Hooks.CraftDez(EtchebestCookMasterTip, e)
     local adv = e.itemID and Advice(e.itemID)
     if adv then
-        EtchebestCookMasterTip:AddLine(" ")
+        EtchebestCookMasterTip:Sep()
         EtchebestCookMasterTip:AddLine("Journal (coût réel)", AR())
         EtchebestCookMasterTip:AddDoubleLine("Coût réel par unité", Money(adv.unit), 0.7, 0.7, 0.7, 1, 1, 1)
         EtchebestCookMasterTip:AddDoubleLine("Seuil de rentabilité", Money(adv.be), 0.7, 0.7, 0.7, 1, 1, 1)
@@ -1515,8 +1709,13 @@ local function ShowTooltip(row)
     if e.missing then
         EtchebestCookMasterTip:AddLine("Un ou plusieurs prix sont introuvables.", 1, 0.5, 0.3)
     end
+    EtchebestCookMasterTip:Sep()
     EtchebestCookMasterTip:AddLine("Clic : ouvrir la recette (ou chercher composants + objet si l'HV est ouvert)  ·  Maj+clic : lier  ·  Clic droit : ajouter à la liste de courses", 0.5, 0.5, 0.56, true)
     EtchebestCookMasterTip:Show()
+end
+Hooks.TipAgain = function()   -- la fiche de l'objet vient d'arriver pendant que l'infobulle est ouverte
+    local r = Hooks.tipRow
+    if r and r.entry and EtchebestCookMasterTip:IsShown() and EtchebestCookMasterTip:GetOwner() == r then ShowTooltip(r) end
 end
 
 local function GetRow(i)
@@ -1678,8 +1877,24 @@ local function SortBy(key)
         DB.sortDesc = not (key == "name" or key == "cost")
     end
     DB.sortBy = key
-    state.stagger = true
+    if DB.animations == false then Refresh(); return end
+    -- chaque ligne glisse de son ancienne place à la nouvelle
+    local old, n = {}, 0
+    for i, e in ipairs(state.list or {}) do old[e.recipeID or e] = i; n = n + 1 end
+    Hooks.AnimEnd("rec")
     Refresh()
+    local top = math.floor((Hooks.Num(frame.scroll:GetVerticalScroll()) or 0) / ROW_H)
+    local see = math.ceil((Hooks.Num(frame.scroll:GetHeight()) or 400) / ROW_H) + 1
+    for i = top + 1, math.min(top + see, #state.list) do
+        local r, j = rows[i], old[state.list[i].recipeID or state.list[i]]
+        if r and j and j ~= i then
+            local d = math.max(-see, math.min(see, i - j)) * ROW_H
+            Hooks.Anim("rec" .. i, 0.5, function(q)
+                local y = -(i - 1) * ROW_H + d * (1 - q)
+                r:SetPoint("TOPLEFT", frame.content, "TOPLEFT", 0, y); r:SetPoint("TOPRIGHT", frame.content, "TOPRIGHT", 0, y)
+            end)
+        end
+    end
 end
 
 local function UpdateScrollbar()
@@ -1715,7 +1930,10 @@ Refresh = function()
         if frame.RefreshOptions then frame.RefreshOptions() end
         return
     elseif DB.tab == "journal" then
-        if frame.RefreshJournal then frame.RefreshJournal() end
+        Hooks.Bil.Refresh()
+        return
+    elseif DB.tab == "sell" then
+        Hooks.Sell.Refresh()
         return
     elseif DB.tab == "de" then
         Hooks.RefreshDez()
@@ -1751,7 +1969,12 @@ Refresh = function()
     else frame.lblCrafts:SetPoint("LEFT", frame.lastSrcBtn or frame.btnAuc, "RIGHT", 20, 0) end
     frame.sub:SetText(state.profName and ("· " .. state.profName) or "la rentabilité à la carte")
     local fullLayout = state.useProc and true or false
-    if state.layoutCooking ~= fullLayout then
+    local moved = Hooks.RankCols()
+    if not frame.rankHead then frame.rankHead = Label(frame.head, 10, C.chalk, "CENTER"); SetFontSafe(frame.rankHead, 10, "", "title"); frame.rankHead:SetText("RANG") end
+    frame.rankHead:SetShown(DB.ranks ~= false)
+    frame.rankHead:ClearAllPoints(); frame.rankHead:SetPoint("CENTER", frame.head, "LEFT", Hooks.rankX, 0)
+    if moved then for _, row in ipairs(rows) do row.aApply(row, row.aCur or 0) end end
+    if state.layoutCooking ~= fullLayout or moved then
         state.layoutCooking = fullLayout
         for key, fs in pairs(frame.headFS) do PlaceCol(fs, frame.head, key) end
         for _, row in ipairs(rows) do
@@ -1766,8 +1989,9 @@ Refresh = function()
         r:Show()
         if state.stagger and i <= 18 then FadeIn(r, (i - 1) * 0.022) end
         r.icon:SetTexture(e.icon)
+        Hooks.RankTag(r, not e.missing and Hooks.Rank(e.roi) or nil, 16, Hooks.rankX)
         local f = r.f
-        f.name:SetText("|c" .. (diffColors[e.diff or -1] or "fff0f0f5") .. e.name .. "|r" ..
+        f.name:SetText("|c" .. Hooks.RareHex(e.itemID) .. e.name .. "|r" ..
             StationTag(e) ..
             (e.learned and "" or "  |cff7a7a85[non apprise]|r") .. (e.isStation and "  |cff8b919c· poste de travail|r" or "") .. (e.via and ("  |cff8b919c· " .. e.via .. "|r") or ""))
         f.cost:SetText(e.missing and Dim(Money(e.cost)) or Money(e.cost))
@@ -1844,6 +2068,29 @@ local function PaintTex(tex, r, g, b, a)
     tex:SetAlpha(a)
 end
 
+-- Rangs : ROI d'une recette ou marge d'une annonce, en %
+Hooks.RANKS = { S = "d9a3ff", A = "ffd36b", B = "7cc8ff", C = "7fe0c4", D = "8796ad", E = "ff7d86" }
+Hooks.Rank = function(p)
+    if DB.ranks == false or not p or p ~= p then return end
+    p = math.floor(p + 0.5)   -- comme le pourcentage affiché
+    return p >= 120 and "S" or p >= 100 and "A" or p >= 70 and "B" or p >= 50 and "C" or p >= 0 and "D" or "E"
+end
+-- size : taille de la lettre, x : son centre depuis la gauche ; une lueur derrière S et A
+Hooks.RankTag = function(r, rank, size, x)
+    if not r.rk then
+        if not rank then return end
+        r.rkH = r:CreateTexture(nil, "ARTWORK", nil, -2); r.rkH:SetTexture(MEDIA .. "sl_halo.tga"); r.rkH:SetSize(size * 2.1, size * 2.1)
+        r.rk = Label(r, size, C.text, "CENTER")
+        r.rkH:SetPoint("CENTER", r.rk)
+    end
+    r.rk:SetShown(rank and true or false)
+    r.rkH:SetShown((rank == "S" or rank == "A") and true or false)
+    if not rank then return end
+    r.rk:ClearAllPoints(); r.rk:SetPoint("CENTER", r, "LEFT", x, 0)
+    r.rk:SetText("|cff" .. Hooks.RANKS[rank] .. rank .. "|r")
+    if rank == "S" then PaintTex(r.rkH, 0.69, 0.30, 1, 0.5) elseif rank == "A" then PaintTex(r.rkH, 1, 0.62, 0.18, 0.4) end
+end
+
 -- Couleurs d'un onglet arrondi selon son état t : 0 repos, 0.45 survol, 1 sélectionné
 local function RoundTabLook(tab, t)
     local acc = AccFor(tab)
@@ -1892,7 +2139,7 @@ local function MakeTab(parent, text)
     b.aApply = function(self, t)
         if Hooks.fx then
             local a, k = AccFor(self), math.max(0, math.min(1, (t - 0.45) / 0.55))   -- 0 = survol, 1 = sélectionné
-            PaintTex(self.line, a[1], a[2], a[3], k)
+            PaintTex(self.line, a[1], a[2], a[3], frame and frame.tabLine and 0 or k)
             PaintTex(self.glow, a[1], a[2], a[3], 0.22 * k)
             PaintTex(self.bg, 1, 1, 1, 0.05 * math.min(1, t / 0.45) * (1 - k))
             local r, g, bl = Mix(C.chalk, { 1, 1, 1, 1 }, math.min(1, t * 2))
@@ -1941,26 +2188,38 @@ Hooks.LayoutTabs = function()
         local on = k ~= "de" or ench
         tb:SetShown(on)
         if on then
-            tb:ClearAllPoints(); tb:SetPoint("TOPLEFT", x, Hooks.fx and -61 or -58)
+            tb:ClearAllPoints(); tb:SetPoint("TOPLEFT", x, Hooks.fx and -61 or -58); tb.px = x
             x = x + tb:GetWidth() + (ROUND and 2 or 6)
         end
     end
     if frame.seg then frame.seg:SetWidth(x - 14) end
+    Hooks.SlideTab(DB.tab)
 end
 
 local function SetTab(key, animate)
-    if key ~= "options" and key ~= "journal" and not (key == "de" and Hooks.IsEnchanter()) then key = "list" end
+    if key ~= "options" and key ~= "journal" and key ~= "sell" and not (key == "de" and Hooks.IsEnchanter()) then key = "list" end
+    local from, to = 0, 0
+    for i, k in ipairs(frame.tabOrder) do if k == DB.tab then from = i end if k == key then to = i end end
     DB.tab = key
     for k, t in pairs(frame.tabs) do t:SetActive(k == key) end
+    Hooks.SlideTab(key, animate)
     if animate then state.stagger = true end
     for _, w in ipairs(frame.listWidgets) do w:SetShown(key == "list") end
     frame.optSF:SetShown(key == "options")
-    frame.jv:SetShown(key == "journal")
-    if frame.dv then frame.dv:SetShown(key == "de") end
+    Hooks.Bil.Show(key == "journal")
+    frame.sv:SetShown(key == "sell")
     if key == "options" and not state.stations then Compute() end
     Refresh()
     if animate then
-        if key == "options" then FadeIn(frame.optSF) elseif key == "journal" then FadeIn(frame.jv) elseif key == "de" then FadeIn(frame.dv) end
+        if key == "options" then FadeIn(frame.optSF) elseif key == "journal" then FadeIn(frame.bv) elseif key == "de" then FadeIn(frame.dv) elseif key == "sell" then FadeIn(frame.sv) end
+        if from ~= to then
+            local dir = to > from and 1 or -1
+            if key == "options" then Hooks.SlideIn("slide", frame.optSF, { 21, -104, -34, 13 }, dir)
+            elseif key == "journal" then Hooks.SlideIn("slide", frame.bv, { 21, -104, -21, 13 }, dir); Hooks.Bil.Go()
+            elseif key == "sell" then Hooks.SlideIn("slide", frame.sv, { 21, -104, -21, 13 }, dir)
+            elseif key == "de" then Hooks.SlideIn("slide", frame.dv, { 21, -104, -21, 13 }, dir)
+            else Hooks.SlideIn("slide", frame.scroll, { 21, -205, -39, 52 }, dir) end
+        end
     end
 end
 Hooks.SetTab = SetTab
@@ -1981,8 +2240,8 @@ local ACCENTS = {
 }
 local OPTION_KEYS = {
     "source", "tsmBuy", "tsmSell", "useVendor", "ahCut", "sellAdjust", "cordon", "cordonChance", "procMode",
-    "useStations", "minSold", "deQ2", "deQ3", "deQ4", "deOnly", "deMinSold", "deAuto", "deMargin", "deMaxPrice", "deBudget", "deNexus", "slotVol", "slotFree", "slotGame", "minProfit", "minRoi", "hideLoss", "hideMissing", "onlyCraftable",
-    "showUnlearned", "sortBy", "sortDesc", "logMargin", "logBuy", "logAll", "logCrafts", "animations", "theme", "minimapHide", "dockTrade", "dockAH", "shopOwned", "shopBank", "showShop", "scale", "opacity",
+    "useStations", "minSold", "deQ2", "deQ3", "deQ4", "deOnly", "deMinSold", "deKey", "deAuto", "deMargin", "deMaxPrice", "deBudget", "deNexus", "bilGroup", "sellDur", "bagTip", "slotVol", "slotFree", "slotGame", "minProfit", "minRoi", "hideLoss", "hideMissing", "onlyCraftable",
+    "showUnlearned", "sortBy", "sortDesc", "logMargin", "logBuy", "logAll", "logCrafts", "animations", "ranks", "theme", "minimapHide", "dockTrade", "dockAH", "shopOwned", "shopBank", "showShop", "scale", "opacity",
 }
 
 local function ResetOptions()
@@ -1992,6 +2251,7 @@ local function ResetOptions()
     DB.accent = nil
     DB.colW = {}
     DB.rainbow = false
+    DB.deSel = {}
 end
 
 local function HexToRGB(hex)
@@ -2150,6 +2410,63 @@ local function BuildOptions()
         y = y + math.max(h, 28) + 6
     end
 
+    -- Choix d'une touche : clic, puis la touche voulue (Échap annule, clic droit efface)
+    local function KeyRow(label, desc, get, set)
+        local h = RowLabel(label, desc, y, 190)
+        local b = FlatButton(content, 160, 24, "")
+        b:SetPoint("TOPRIGHT", content, "TOPRIGHT", -12, -y)
+        b.text:SetWidth(150); b.text:SetWordWrap(false)
+        b:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+        local AS = Hooks.DezBuyState()
+        local function Paint()
+            b:SetActive(b.wait and true or false)
+            b.text:SetText(b.wait and "Appuie sur une touche..." or get() and AS.KeyText(get()) or "Choisir une touche")
+        end
+        local function Stop()
+            if not b.wait then return end
+            b.wait, AS.capture = nil, nil
+            pcall(b.EnableKeyboard, b, false)
+            Paint()
+        end
+        local function Take(k)
+            k = (IsAltKeyDown() and "ALT-" or "") .. (IsControlKeyDown() and "CTRL-" or "") .. (IsShiftKeyDown() and "SHIFT-" or "") .. k
+            set(k); Stop()
+            local other = GetBindingAction and GetBindingAction(k)
+            Chat("touche « " .. AS.KeyText(k) .. " » : achète le suivant pendant une session d'achat" .. (other and other ~= "" and ". Son action habituelle (" .. (_G["BINDING_NAME_" .. other] or other) .. ") est remplacée seulement à ce moment-là." or "."))
+        end
+        b:SetScript("OnClick", function(_, btn)
+            if btn == "RightButton" then Stop(); set(false); Paint(); return end
+            if b.wait then Stop(); return end
+            if InCombatLockdown() then Chat("impossible de choisir une touche en combat."); return end
+            b.wait, AS.capture = true, true
+            b:EnableKeyboard(true)
+            if b.SetPropagateKeyboardInput then b:SetPropagateKeyboardInput(false) end
+            Paint()
+        end)
+        b:SetScript("OnKeyDown", function(_, k)
+            if not b.wait then return end
+            if k == "ESCAPE" then Stop(); return end
+            if k:find("^[LR]?SHIFT$") or k:find("^[LR]?CTRL$") or k:find("^[LR]?ALT$") or k:find("^[LR]?META$") or k == "UNKNOWN" or k == "PRINTSCREEN" then return end
+            Take(k)
+        end)
+        b:HookScript("OnMouseDown", function(_, btn)   -- boutons du milieu et latéraux de la souris, en visant le bouton
+            if not b.wait or btn == "LeftButton" or btn == "RightButton" then return end
+            Take(btn == "MiddleButton" and "BUTTON3" or btn:upper())
+        end)
+        b:HookScript("OnHide", Stop)
+        b:HookScript("OnEnter", function(self)
+            local T = EtchebestCookMasterTip
+            T:SetOwner(self, "ANCHOR_LEFT"); T:AddLine("Touche « Acheter le suivant »", 1, 1, 1)
+            T:AddLine("Clic, puis appuie sur la touche voulue (Ctrl, Alt et Maj acceptés). Pour un bouton de souris, garde le curseur ici. Échap annule, clic droit efface.", 0.8, 0.8, 0.8, true)
+            T:AddLine("Un appui = un seul achat. Ailleurs que sur la page « Acheter » en session, la touche garde son rôle normal.", 1, 0.7, 0.36, true)
+            T:Show()
+        end)
+        b:HookScript("OnLeave", function() EtchebestCookMasterTip:Hide() end)
+        OnRefresh(Paint)
+        frame.keyBtn = b
+        y = y + math.max(h, 28) + 6
+    end
+
     local function Gold(get) return get() end
 
     -- ================= PRIX =================
@@ -2199,6 +2516,13 @@ local function BuildOptions()
 
 
     -- ================= LISTE DE COURSES =================
+    Section("DÉsenchantement")
+    KeyRow("Touche « Acheter le suivant »", "Page Acheter, pendant une session : un appui = un seul achat",
+        function() return DB.deKey or nil end, function(k) DB.deKey = k or false; Hooks.DezBuyState().Bind() end)
+
+    Toggle("Conseil sur les objets de mes sacs", "Dans l'infobulle : désenchanter, vendre à l'HV ou au PNJ, avec le meilleur choix en vert",
+        function() return DB.bagTip ~= false end, function(v) DB.bagTip = v end)
+
     Section("Liste de courses")
     Toggle("Retirer ce que je possède déjà", "Décompte les objets de mes sacs",
         function() return DB.shopOwned ~= false end,
@@ -2226,8 +2550,10 @@ local function BuildOptions()
     Segmented("Onglet sur l'hôtel des ventes", "Petit onglet en haut à gauche de la fenêtre",
         { { "Au-dessus", "above" }, { "Dans la barre", "in" } },
         function() return DB.dockAH end, function(v) DB.dockAH = v; Hooks.DockApply() end)
-    Toggle("Animations au survol", "Fondus sur les boutons, lignes, onglets et interrupteurs",
+    Toggle("Animations", "Survol, achats, scan, tri, onglets et bilan",
         function() return DB.animations ~= false end, function(v) DB.animations = v end)
+    Toggle("Rangs de S à E", "ROI d'une recette ou marge d'une annonce : S dès 120 %, A 100 %, B 70 %, C 50 %, D 0 %, E = perte",
+        function() return DB.ranks ~= false end, function(v) DB.ranks = v end)
     Number("Opacité du fond (%)", "De 40 à 100",
         function() return DB.opacity or 97 end, function(n) DB.opacity = n; ApplyAppearance() end, 40, 100)
 
@@ -2384,11 +2710,11 @@ local function BuildJournal()
     pc:SetPoint("LEFT", eb, "RIGHT", 4, 0)
     pc:SetText("%")
 
-    local bclr = FlatButton(jv, 130, 24, "Vider le journal")
+    local bclr = FlatButton(jv, 130, 24, "Effacer les crafts")
     bclr:SetPoint("TOPRIGHT", -13, 0)
     bclr:SetScript("OnClick", function()
-        if not IsShiftKeyDown() then Chat("maintiens Maj en cliquant pour vider le journal."); return end
-        DB.journal = {}; J(); Chat("journal vidé."); Refresh()
+        if not IsShiftKeyDown() then Chat("maintiens Maj en cliquant pour effacer les crafts et les achats de composants."); return end
+        DB.journal = {}; J(); Chat("crafts et achats de composants effacés."); Refresh()
     end)
 
     local hint = Label(jv, 10, C.muted, "LEFT")
@@ -2510,7 +2836,6 @@ local function BuildJournal()
             return a.p.cost > b.p.cost
         end)
         local hist = {}
-        for _, b in ipairs(j.buys) do hist[#hist + 1] = { t = b.t, kind = "buy", d = b } end
         for _, c in ipairs(j.crafts) do hist[#hist + 1] = { t = c.t2 or c.t, kind = "craft", d = c } end
         table.sort(hist, function(a, b) return a.t > b.t end)
 
@@ -2520,7 +2845,7 @@ local function BuildJournal()
             lines[#lines + 1] = { kind = "note", text = "Aucun craft enregistré. Achète tes composants à l'HV puis fabrique : le journal calcule le coût réel tout seul." }
         end
         for _, pr in ipairs(prods) do lines[#lines + 1] = { kind = "prod", id = pr.id, p = pr.p } end
-        lines[#lines + 1] = { kind = "title", text = "HISTORIQUE (80 derniers)", rgb = { 0.45, 0.78, 1.00 }, hex = "73c8ff" }
+        lines[#lines + 1] = { kind = "title", text = "DERNIERS CRAFTS", rgb = { 0.45, 0.78, 1.00 }, hex = "73c8ff" }
         if #hist == 0 then lines[#lines + 1] = { kind = "note", text = "Rien pour l'instant." } end
         for i = 1, math.min(80, #hist) do lines[#lines + 1] = { kind = "hist", h = hist[i] } end
 
@@ -2773,6 +3098,52 @@ Hooks.FxDress = function(f, headH, gw, gh)
     end
     Paint(); OnAccent(Paint)
 end
+-- Reflet qui traverse un cadre de gauche à droite
+Hooks.Shine = function(host, key, w, h, delay, dur, a)
+    local t = host.shine
+    if not t then
+        t = host:CreateTexture(nil, "OVERLAY"); host.shine = t
+        t:SetTexture(MEDIA .. "sl_halo.tga"); t:SetTexCoord(0, 1, 0.49, 0.51)
+    end
+    t:SetSize(150, h); PaintTex(t, 1, 1, 1, a or 0.26); t:Hide()
+    Hooks.Anim(key, dur or 0.9, function(_, k)
+        t:Show(); t:ClearAllPoints(); t:SetPoint("LEFT", host, "LEFT", -150 + (w + 150) * k, 0)
+    end, function() t:Hide() end, delay or 0)
+end
+-- Contour d'accent qui bat deux fois puis s'éteint
+Hooks.Pulse = function(host, key, delay)
+    local e = host.edges
+    if not e then
+        e = {}; host.edges = e
+        for i, v in ipairs({ { "TOPLEFT", "TOPRIGHT" }, { "BOTTOMLEFT", "BOTTOMRIGHT" }, { "TOPLEFT", "BOTTOMLEFT" }, { "TOPRIGHT", "BOTTOMRIGHT" } }) do
+            local t = host:CreateTexture(nil, "OVERLAY"); t:SetTexture(FLAT); t:SetPoint(v[1]); t:SetPoint(v[2])
+            if i < 3 then t:SetHeight(2) else t:SetWidth(2) end
+            e[i] = t
+        end
+    end
+    local function Set(a) for _, t in ipairs(e) do PaintTex(t, C.accent[1], C.accent[2], C.accent[3], a) end end
+    Set(0)
+    Hooks.Anim(key, 2.2, function(_, k) Set((1 - k) * (0.5 + 0.5 * math.cos(k * 4 * math.pi + math.pi))) end, function() Set(0) end, delay or 0)
+end
+-- Page qui arrive du côté de l'onglet choisi ; pts : ses deux ancrages de repos
+Hooks.SlideIn = function(key, w, pts, dir)
+    Hooks.AnimEnd(key)
+    Hooks.Anim(key, 0.34, function(q)
+        local dx = dir * 18 * (1 - q)
+        w:SetPoint("TOPLEFT", pts[1] + dx, pts[2]); w:SetPoint("BOTTOMRIGHT", pts[3] + dx, pts[4])
+    end)
+end
+-- Trait orange unique sous les onglets : il glisse de l'un à l'autre
+Hooks.SlideTab = function(key, animate)
+    local ln, tb = frame.tabLine, frame.tabs[key]
+    if not ln or not tb or not tb.px then return end
+    local x0, w0, x1, w1 = ln.x or tb.px, ln.w or tb:GetWidth(), tb.px, tb:GetWidth()
+    Hooks.Anim("tabline", animate and 0.34 or 0.001, function(q)
+        ln.x, ln.w = x0 + (x1 - x0) * q, w0 + (w1 - w0) * q
+        ln:ClearAllPoints(); ln:SetPoint("TOPLEFT", ln.x, -89); ln:SetWidth(math.max(1, ln.w))
+    end)
+end
+
 -- Grand panneau arrondi derrière une liste (dessiné sur le cadre lui-même, donc toujours sous le texte)
 Hooks.FxPanel = function(f, l, t, r, b)
     local p = RoundTex(f, "s", false, -4)
@@ -3276,6 +3647,16 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         end
         return v or nil
     end
+    -- Valeur au dez d'un objet fabriqué : nil = pas désenchantable, false = prix des compos inconnu ; puis niveau d'enchantement demandé et niveau actuel
+    Hooks.DezVal = function(id)
+        local _, link, q, lvl = C_Item.GetItemInfo(id)
+        local _, _, _, _, _, class = C_Item.GetItemInfoInstant(id)
+        if not (q and lvl) or q < 2 or q > 4 or (class ~= 2 and class ~= 4) or NODE[id] then return end
+        local no, need = TipCheck(nil, nil, link)
+        if no or not Outcomes(class == 2, q, lvl) then return end
+        AS.vals = {}   -- prix des compos du moment
+        return DeValue(class == 2, q, lvl) or false, need, (EnchantRank())
+    end
     -- Prix le plus haut accepté pour respecter la marge et le maximum par objet
     local function PriceLimit(de)
         return math.min(de / (1 + (DB.deMargin or 20) / 100), (DB.deMaxPrice or 5) * 10000)
@@ -3286,10 +3667,22 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
     AS.have = {}
     local QN = { [2] = { "vert", "Uncommon" }, [3] = { "bleu", "Rare" }, [4] = { "violet", "Epic" } }
     -- Attente du scan automatique : 5 s pour les bleus, 15 s dès que les verts sont cochés (bien plus d'annonces à lire)
-    function AS.Gap() return DB.deQ3 and not DB.deQ2 and 5 or 15 end
+    -- Qualité à chercher ? Si des compos sont choisies, ce sont elles qui décident ; sinon, les cases Vert / Bleu / Violet
+    function AS.Q(q)
+        local pl = AS.Plan()
+        if pl then return pl.q[q] or false end
+        return DB["deQ" .. q] and true or false
+    end
+    function AS.QClick(key)
+        if dv.view == "buy" and AS.Any() then
+            Chat("tes compos choisissent déjà la couleur. Pour revenir aux couleurs : « Compos », puis « Tout afficher ».")
+        else DB[key] = not DB[key] end
+        AS.Changed()
+    end
+    function AS.Gap() return AS.Q(3) and not AS.Q(2) and 5 or 15 end
     function AS.MaxAuto() return 1200 / AS.Gap() end   -- environ 20 minutes d'attente cumulée
-    function AS.On() local t = {}; for q = 2, 4 do if DB["deQ" .. q] then t[#t + 1] = q end end return t end
-    function AS.Missing() local t = {}; for q = 2, 4 do if DB["deQ" .. q] and not AS.have[q] then t[#t + 1] = q end end return t end
+    function AS.On() local t = {}; for q = 2, 4 do if AS.Q(q) then t[#t + 1] = q end end return t end
+    function AS.Missing() local t = {}; for q = 2, 4 do if AS.Q(q) and not AS.have[q] then t[#t + 1] = q end end return t end
     function AS.Names(t, sep) local o = {}; for _, q in ipairs(t) do o[#o + 1] = QN[q][1] .. "s" end return table.concat(o, sep or " et ") end
     -- Filtre par niveau d'objet : renvoie mini, maxi (nil, nil sans filtre) ; bornes acceptées dans les deux sens
     function AS.Lvl()
@@ -3298,17 +3691,141 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         a, b = a or 0, b or 999
         return math.min(a, b), math.max(a, b)
     end
-    -- Le scan en mémoire couvre-t-il les niveaux demandés ? (AS.rng : niveaux lus, nil = tous)
-    function AS.Covers()
-        if not AS.rng then return true end
+    -- Tableau « niveau → compos » : niveau mini, maxi, poussière, essence, autre essence, éclat.
+    -- DB.deSel[ligne] = true (toute la tranche) ou { [compo] = true } (seulement ces compos, à ces niveaux)
+    AS.ROWS = {
+        { 1, 15, 10940, 10938 }, { 16, 20, 10940, 10939, nil, 10978 }, { 21, 25, 10940, 10939, 10998, 10978 }, { 26, 30, 11083, 10939, 11082, 11084 },
+        { 31, 35, 11083, 11134, nil, 11138 }, { 36, 40, 11137, 11135, nil, 11139 }, { 41, 45, 11137, 11174, nil, 11177 }, { 46, 50, 11176, 11175, nil, 11178 },
+        { 51, 55, 11176, 16202, nil, 14343 }, { 56, 999, 16204, 16203, nil, 14344 }, { 56, 999, nil, nil, nil, 20725 },   -- la dernière : violets seulement
+    }
+    function AS.Sel()
+        if type(DB.deSel) ~= "table" then
+            DB.deSel = {}
+            for id in pairs(type(DB.deMats) == "table" and DB.deMats or {}) do   -- choix faits avec l'ancien menu
+                for k, r in ipairs(AS.ROWS) do for c = 3, 6 do
+                    if r[c] == id then DB.deSel[k] = DB.deSel[k] or {}; DB.deSel[k][id] = true end
+                end end
+            end
+            DB.deMats = nil
+        end
+        return DB.deSel
+    end
+    function AS.Any() return next(AS.Sel()) ~= nil end
+    function AS.Row(q, lvl)
+        if q == 4 and lvl >= 56 then return 11 end
+        for k = 1, 10 do if lvl <= AS.ROWS[k][2] then return k end end
+    end
+    function AS.RowText(k, short)
+        if k == 11 then return "Violets" end
+        local r = AS.ROWS[k]
+        local a = k == 1 and 5 or r[1]
+        return r[2] >= 999 and a .. (short and "+" or " et +") or a .. (short and "-" or " à ") .. r[2]
+    end
+    function AS.Main(lots)
+        local id, best
+        for _, l in ipairs(lots or {}) do if not best or l[3] > best then id, best = l[1], l[3] end end
+        return id
+    end
+    -- D'où vient la compo id dans la tranche k : { { qualité, arme ou pas }, ... } ; rare = jamais la plus probable, environ une fois sur cinq
+    function AS.From(k, id)
+        AS.from = AS.from or {}
+        local key = k .. ":" .. id
+        if not AS.from[key] then
+            local top, low = {}, {}
+            local a, b = AS.ROWS[k][1], math.min(75, AS.ROWS[k][2])
+            for q = 2, 4 do for w = 0, 1 do
+                local m, l
+                for lvl = a, b do
+                    if AS.Row(q, lvl) == k then
+                        local lots = Outcomes(w == 1, q, lvl)
+                        if AS.Main(lots) == id then m = true end
+                        for _, x in ipairs(lots or {}) do if x[1] == id and x[3] >= 10 then l = true end end
+                    end
+                end
+                if m then top[#top + 1] = { q, w == 1 } end
+                if l then low[#low + 1] = { q, w == 1 } end
+            end end
+            AS.from[key] = { set = #top > 0 and top or low, rare = #top == 0 }
+        end
+        return AS.from[key]
+    end
+    -- Cet objet fait-il partie des cases choisies ?
+    function AS.Hit(q, lvl, lots)
+        local k = AS.Row(q, lvl)
+        local c = k and AS.Sel()[k]
+        if not c then return false end
+        if c == true then return true end
+        if c[AS.Main(lots) or 0] then return true end
+        for _, l in ipairs(lots) do if c[l[1]] and l[3] >= 10 and AS.From(k, l[1]).rare then return true end end
+        return false
+    end
+    function AS.MatKey()
+        local t = {}
+        for k, c in pairs(AS.Sel()) do
+            if c == true then t[#t + 1] = tostring(k) else for id in pairs(c) do t[#t + 1] = k .. ":" .. id end end
+        end
+        table.sort(t); return table.concat(t, ",")
+    end
+    -- Ce qu'il faut demander à l'HV pour les cases choisies (et les cases « Niveau ») : qualités, armes / armures, tranches de niveaux. nil = rien de choisi
+    function AS.Plan()
+        if not AS.Any() then return end
+        local key = AS.MatKey() .. "|" .. tostring(DB.deLvlMin) .. "|" .. tostring(DB.deLvlMax)
+        if AS.plan and AS.plan.key == key then return AS.plan end
+        local pl = { key = key, q = {}, segs = {} }
+        for lvl = 1, 75 do
+            local on
+            for q = 2, 4 do for w = 0, 1 do
+                local lots = AS.InLvl(lvl) and Outcomes(w == 1, q, lvl)
+                if lots and AS.Hit(q, lvl, lots) then
+                    on, pl.q[q] = true, true
+                    if w == 1 then pl.w = true else pl.a = true end
+                end
+            end end
+            if on then
+                local hi, last = lvl == 75 and 999 or lvl, pl.segs[#pl.segs]
+                if last and lvl - last[2] <= 3 then last[2] = hi   -- tranches proches : une seule recherche
+                else pl.segs[#pl.segs + 1] = { lvl, hi } end
+            end
+        end
+        AS.plan = pl
+        return pl
+    end
+    -- Tranches de niveaux à lire (nil = toutes)
+    function AS.Segs()
+        local pl = AS.Plan()
+        if pl then return pl.segs end
         local a, b = AS.Lvl()
-        return a and a >= AS.rng[1] and b <= AS.rng[2] or false
+        return a and { { a, b } } or nil
+    end
+    -- Armes ou armures seulement, quand le choix ne vient que des unes ou des autres (nil = les deux)
+    function AS.Kind()
+        local pl = AS.Plan()
+        return pl and (pl.w and not pl.a and "w" or pl.a and not pl.w and "a") or nil
+    end
+    function AS.What()   -- ce que contient le scan en mémoire, nil = tout
+        local t
+        for _, r in ipairs(AS.segs or {}) do t = (t and t .. " ; " or "") .. AS.RngText(r) end
+        local k = AS.kind and (AS.kind == "w" and "armes" or "armures")
+        return t and k and k .. ", " .. t or t or k
+    end
+    -- Le scan en mémoire couvre-t-il les niveaux demandés ? (AS.segs : tranches lues, nil = toutes)
+    function AS.Covers()
+        if AS.kind and AS.Kind() ~= AS.kind then return false end
+        if not AS.segs then return true end
+        local want = AS.Segs()
+        if not want then return false end
+        for _, r in ipairs(want) do
+            local ok
+            for _, h in ipairs(AS.segs) do if r[1] >= h[1] and r[2] <= h[2] then ok = true end end
+            if not ok then return false end
+        end
+        return true
     end
     function AS.RngText(r) return r[1] <= 0 and "jusqu'au niveau " .. r[2] or r[2] >= 999 and "niveau " .. r[1] .. " et plus" or r[1] == r[2] and "niveau " .. r[1] or "niveaux " .. r[1] .. " à " .. r[2] end
-    -- L'HV filtre sur le niveau demandé pour porter l'objet, en général 5 de moins que le niveau d'objet : 3 niveaux de marge en plus
-    function AS.Req()
-        if not AS.rng then return end
-        local lo, hi = math.min(52, AS.rng[1] - 8), AS.rng[2]
+    -- L'HV filtre sur le niveau demandé pour porter l'objet, en général 5 de moins que le niveau d'objet : 1 niveau de marge de chaque côté
+    function AS.Req(r)
+        if not r then return end
+        local lo, hi = math.min(50, r[1] - 6), math.max(1, r[2] - 4)
         return lo > 0 and lo or nil, hi < 60 and hi or nil
     end
     function AS.InLvl(l) local a, b = AS.Lvl(); return not a or l >= a and l <= b end
@@ -3331,22 +3848,30 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         end
         T:Show()
     end
+    function AS.Busy() return AS.state == "mats" or AS.state == "browse" or AS.state == "filter" end   -- lecture de l'HV ; pendant la vérification, on peut déjà acheter
     local function Scanning() return AS.state == "mats" or AS.state == "browse" or AS.state == "filter" or AS.state == "search" end
 
     -- Applique les réglages au scan gardé en mémoire : lignes à afficher + objets encore à vérifier
     local function BuildRows()
         AS.vals = {}
         local rows, todo, rank, count = {}, {}, EnchantRank(), 0
+        local all, cnt = not AS.Any(), {}
+        local qOn = { [2] = AS.Q(2), [3] = AS.Q(3), [4] = AS.Q(4) }
+        local function Keep(v, n, q, lvl)   -- compte l'annonce dans sa tranche, et dit si elle est à garder
+            local k = AS.Row(q, lvl)
+            if k then cnt[k] = (cnt[k] or 0) + n end
+            return all or AS.Hit(q, lvl, v.lots)
+        end
         for _, s in ipairs(AS.snap) do
-            local v = DB["deQ" .. s.q] and not DB.deIgnore[s.id] and AS.InLvl(s.lvl) and DeValue(s.weapon, s.q, s.lvl)
+            local v = (qOn[s.q] or not all) and not DB.deIgnore[s.id] and AS.InLvl(s.lvl) and DeValue(s.weapon, s.q, s.lvl)
             if v and s.min <= PriceLimit(v.de) then
                 local lots = AS.lots[s.kid]
-                if not lots then s.est = v.de - s.min; todo[#todo + 1] = s
+                if not lots then if Keep(v, 1, s.q, s.lvl) then s.est = v.de - s.min; todo[#todo + 1] = s end
                 else
                     local same = {}
                     for _, l in ipairs(lots) do
                         local lv = l.lvl and l.lvl ~= s.lvl and DeValue(s.weapon, s.q, l.lvl) or v
-                        if not AS.gone[l.auc] and not l.no and AS.InLvl(l.lvl or s.lvl) and l.price <= PriceLimit(lv.de) and not (l.need and rank and rank < l.need) then
+                        if not AS.gone[l.auc] and not l.no and AS.InLvl(l.lvl or s.lvl) and l.price <= PriceLimit(lv.de) and not (l.need and rank and rank < l.need) and Keep(lv, 1, s.q, l.lvl or s.lvl) then
                             count = count + 1
                             local key = l.price .. ":" .. (l.lvl or 0) .. ":" .. l.name
                             local g = same[key]
@@ -3363,10 +3888,10 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             end
         end
         table.sort(todo, function(a, b) return a.est > b.est end)
-        AS.rows, AS.queue, AS.todo, AS.count = rows, todo, #todo, count
+        AS.rows, AS.queue, AS.todo, AS.count, AS.cnt = rows, todo, #todo, count, cnt
     end
     -- Avancement du scan, de 0 à 1. L'HV ne dit pas combien d'objets il va envoyer : on se cale sur le scan précédent
-    function AS.Key() return (AS.want and AS.want[2] and "2" or "") .. (AS.want and AS.want[3] and "3" or "") .. (AS.want and AS.want[4] and "4" or "") .. (AS.rng and ":" .. AS.rng[1] .. "-" .. AS.rng[2] or "") end
+    function AS.Key() return (AS.want and AS.want[2] and "2" or "") .. (AS.want and AS.want[3] and "3" or "") .. (AS.want and AS.want[4] and "4" or "") .. (AS.segs and ":" .. (AS.What() or "") or "") .. (AS.kind or "") end
     function AS.Frac()
         local n, st = AS.total or 0, AS.state
         if st == "mats" then return 0.01 end
@@ -3412,7 +3937,15 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
     local function Ask(name, ...) AS.pending, AS.waiting, AS.deadline = { name = name, ... }, nil, GetTime() + 30 end
 
     -- Réglages dont dépend la liste : s'ils changent pendant une vérification, il faut la compléter ensuite
-    local function Sig() return table.concat({ tostring(DB.deMargin), tostring(DB.deMaxPrice), tostring(DB.deQ2), tostring(DB.deQ3), tostring(DB.deQ4), tostring(DB.source), tostring(DB.deLvlMin), tostring(DB.deLvlMax) }, "|") end
+    local function Sig() return table.concat({ tostring(DB.deMargin), tostring(DB.deMaxPrice), tostring(DB.deQ2), tostring(DB.deQ3), tostring(DB.deQ4), tostring(DB.source), tostring(DB.deLvlMin), tostring(DB.deLvlMax), AS.MatKey() }, "|") end
+    function AS.TimeLog()   -- durée de chaque étape du dernier scan
+        if not (AS.t0 and AS.tB and AS.tF) then return end
+        local b0 = AS.b0 or AS.t0
+        Log(string.format("durée du scan : %.1f s (prix des compos %.1f s, %d pages en %.1f s%s, tri et fiches %.1f s, vérification %.1f s ; %d objets repris du scan d'avant)",
+            GetTime() - AS.t0, math.max(0, b0 - AS.t0), AS.pages or 0, AS.tB - b0, AS.cut and ", arrêt au bon prix" or AS.top and (AS.pages or 0) > 1 and (AS.down or 0) > (AS.up or 0) * 0.05 and ", HV non triée par prix" or "",
+            AS.tF - AS.tB, GetTime() - AS.tF, AS.reused or 0))
+        AS.t0 = nil
+    end
     local Verify
     local function NextKey()
         AS.idx = AS.idx + 1
@@ -3424,6 +3957,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             local changed = AS.sig ~= Sig()
             Log(string.format("vérification : %d objets, %d sans réponse, %d annonces rentables, %d restants (marge %s %%%s)", #AS.keys, fail, AS.count, AS.todo,
                 tostring(DB.deMargin), changed and ", réglages changés entre-temps" or ""))
+            AS.TimeLog()
             ScanStop("done")
             if changed then Verify() elseif fail > 0 then Verify(true) end
             return
@@ -3450,7 +3984,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         AS.hov = (AS.hov or 0) + 1
         local n = AS.hov
         C_Timer.After(0.08, function()
-            if AS.hov ~= n or not dv or dv.view ~= "buy" then return end
+            if AS.hov ~= n or not dv or dv.view ~= "buy" or not frame:IsShown() then return end
             for _, r in ipairs(drows) do
                 if r:IsShown() and r.entry and r.entry.auc and (r:IsMouseOver() or r.act:IsMouseOver()) then Prep(r.entry); return end
             end
@@ -3460,6 +3994,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
     -- (retry : seulement ceux restés sans réponse au premier essai)
     Verify = function(retry)
         if Scanning() or AS.state == "prep" or state.deBuying or not state.deSess or #AS.snap == 0 or not Hooks.AHOpen() then return end
+        AS.resumeAt = nil
         BuildRows()
         if #AS.queue == 0 then RefreshDez(); return end
         AS.keys, AS.idx, AS.sig = {}, 0, Sig()
@@ -3471,6 +4006,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
     end
     -- Un réglage a changé : tri immédiat, puis vérification de ce qui manque
     local function Changed() RefreshDez(); if dv.view == "buy" then Verify() end end
+    AS.Changed = Changed
 
     -- Lecture de l'HV : garde tout objet dont le prix le plus bas ne dépasse pas sa valeur au dez
     local function Filter()
@@ -3483,13 +4019,17 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             local min, D = r.minPrice or 0, AS.diag
             if (class ~= 2 and class ~= 4) or NODE[id] then D.other = D.other + 1
             else
-                local name, _, q, ilvl = C_Item.GetItemInfo(id)
+                local name, _, q, ilvl, req = C_Item.GetItemInfo(id)
                 if not q then
                     local ok, ki = pcall(C_AuctionHouse.GetItemKeyInfo, r.itemKey)
                     q = ok and ki and ki.quality or nil
                 end
                 if lvl <= 0 then lvl = ilvl or 0 end
                 local w = class == 2
+                if req and AS.want[q or 0] and ilvl and ilvl > 6 then   -- pour le journal : l'écart habituel de 5 niveaux est-il vrai ici ?
+                    local d = ilvl - req
+                    if d >= 4 and d <= 6 then D.gapOK = (D.gapOK or 0) + 1 else D.gapKO = (D.gapKO or 0) + 1; D.gapEx = D.gapEx or ("id " .. id .. " niveau " .. ilvl .. " porté au " .. req) end
+                end
                 if AS.want[q or 0] and lvl > 0 and min > 0 then
                     D[q] = (D[q] or 0) + 1
                     local v = DeValue(w, q, lvl)
@@ -3507,21 +4047,29 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
                     local v = DeValue(w, q, lvl)
                     if not v then D.noval = D.noval + 1
                     elseif min > v.de then D.dear = D.dear + 1
-                    else AS.snap[#AS.snap + 1] = { key = r.itemKey, kid = KeyID(r.itemKey), id = id, q = q, lvl = lvl, weapon = w, min = min, icon = icon } end
+                    else
+                        local kid, old = KeyID(r.itemKey)
+                        AS.snap[#AS.snap + 1] = { key = r.itemKey, kid = kid, id = id, q = q, lvl = lvl, weapon = w, min = min, icon = icon, qty = r.totalQuantity }
+                        old = AS.prev and AS.prev[kid]
+                        if old and r.totalQuantity and old.min == min and old.qty == r.totalQuantity then AS.lots[kid] = old.lots; AS.reused = AS.reused + 1 end
+                    end
                 else D.other = D.other + 1 end
             end
         end
         if AS.fi <= #AS.all then return end
-        if #AS.late > 0 and GetTime() < AS.lateEnd then
+        if #AS.late ~= AS.lateN then AS.lateN, AS.lateT = #AS.late, GetTime() end
+        if #AS.late > 0 and GetTime() < AS.lateEnd and GetTime() - AS.lateT < 3 then   -- plus aucune fiche n'arrive depuis 3 s : inutile d'attendre
             AS.all, AS.late, AS.fi, AS.lateAt = AS.late, {}, 1, GetTime() + 0.5   -- fiches d'objets en cours de chargement
             return
         end
         local D = AS.diag
         D.late = #AS.late
+        AS.tF, AS.prev = GetTime(), nil
         AS.all, AS.late, AS.time = {}, {}, AS.keep or GetTime()
         BuildRows()
         Log(string.format("scan HV : %d objets lus, %d plus chers que leur dez, %d sans valeur connue, %d autres, %d fiches non chargées, %d gardés, %d avec tes réglages (marge %s %%)",
             AS.total or 0, D.dear, D.noval, D.other, D.late, #AS.snap, #AS.queue, tostring(DB.deMargin)))
+        Log(string.format("  écart niveau d'objet / niveau requis : %d objets à 5 (±1), %d autres%s", D.gapOK or 0, D.gapKO or 0, D.gapEx and " (ex. " .. D.gapEx .. ")" or ""))
         for q = 2, 4 do
             if AS.want[q] then
                 AS.have[q] = true
@@ -3533,6 +4081,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             local s = AS.queue[i]
             Log(string.format("  id %d niveau %d qualité %d : HV %d, dez %d", s.id, s.lvl, s.q, s.min, s.min + s.est))
         end
+        if not (state.deSess and #AS.queue > 0) then AS.TimeLog() end
         AS.state = "done"
         if D.late > 0 then Chat(D.late .. " objets n'ont pas pu être lus (fiches non chargées). Un second scan les trouvera sans doute.") end
         if state.deSess and #AS.queue > 0 then Verify() else ScanStop("done") end
@@ -3560,6 +4109,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             end
         end
         AS.lots[s.kid] = list
+        AS.lotT[s.kid] = GetTime()
     end
     Tick = function()
         AS.Bar()
@@ -3571,7 +4121,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         if not Scanning() and AS.state ~= "prep" then tick:SetScript("OnUpdate", nil); return end
         if GetTime() > AS.deadline then
             if AS.state == "prep" then Log("vérification sans réponse : " .. AS.cur.kid); ScanStop("done")
-            elseif AS.state == "mats" then Log("prix des compos : pas de réponse, prix connus gardés"); AS.Browse()
+            elseif AS.state == "mats" then AS.matK = 5; Log("prix des compos : pas de réponse, prix connus gardés"); AS.Browse()
             elseif AS.state == "search" then NextKey() else ScanStop("idle", "l'hôtel des ventes ne répond pas, relance le scan.") end
             return
         end
@@ -3588,13 +4138,49 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         AS.own = false
         if not ok then Log("scan HV : " .. tostring(err)); ScanStop("idle", "scan refusé par le jeu (détail dans /ecm log).") end
     end
+    AS.lotT = {}
+    -- Prix au-delà duquel aucun objet de la tranche ne peut rapporter : la plus haute valeur au dez possible, sans compter la marge.
+    -- Le tri par marge ou par prix max reste donc possible ensuite sans rescanner. nil = inconnu, on lit tout
+    function AS.Top(seg)
+        local top
+        for lvl = math.max(1, seg and seg[1] or 1), math.min(75, seg and seg[2] or 75) do
+            for q in pairs(AS.want) do for w = 0, 1 do
+                if AS.kind ~= (w == 1 and "a" or "w") then
+                    local v = DeValue(w == 1, q, lvl)
+                    if v and v.de > (top or 0) then top = v.de end
+                end
+            end end
+        end
+        return top
+    end
+    -- Les pages arrivent du moins cher au plus cher : vrai quand toute la dernière page est trop chère.
+    -- "sens" si l'HV trie à l'envers. Si elle ne trie pas du tout, on ne s'arrête jamais avant la fin
+    function AS.TooDear(res)
+        local a, n, over, prev, lo, hi = AS.seenN or 0, 0, true, AS.lastP, nil, nil
+        for i = a + 1, #res do
+            local m = res[i].minPrice or 0
+            if m > 0 then
+                n = n + 1
+                if prev and m > prev then AS.up = AS.up + 1 elseif prev and m < prev then AS.down = AS.down + 1 end
+                prev, lo, hi = m, math.min(lo or m, m), math.max(hi or m, m)
+                if m <= (AS.top or 0) then over = false end
+            end
+        end
+        AS.seenN, AS.lastP = #res, prev
+        if AS.pages <= 3 then Log(string.format("  page %d : %d objets, de %d à %d, ordre : %d montées, %d baisses, seuil %s", AS.pages, #res - a, lo or 0, hi or 0, AS.up, AS.down, tostring(AS.top))) end
+        if not AS.top then return end
+        if a == 0 and not AS.flip and AS.down >= 20 and AS.up <= AS.down * 0.05 then return "sens" end
+        return n >= 5 and over and AS.up >= 20 and AS.down <= AS.up * 0.05
+    end
     -- add : complète le scan en mémoire avec les seules qualités qui manquent
-    local function ScanStart(add)
+    -- full : relit tout, sans rien reprendre du scan précédent (Maj + clic)
+    local function ScanStart(add, full)
         if not Hooks.AHOpen() then Chat("ouvre l'hôtel des ventes d'abord."); return end
         if not (C_AuctionHouse and C_AuctionHouse.SendBrowseQuery and C_AuctionHouse.PlaceBid) then Chat("cet hôtel des ventes n'est pas pris en charge."); return end
         if state.deBuying or AS.state == "prep" then return end
         add = add and next(AS.have) and true or false
         local list = add and AS.Missing() or AS.On()
+        if #list == 0 and AS.Any() then Chat("tes cases « Niveau » et les tranches choisies dans « Compos » ne vont pas ensemble."); return end
         if #list == 0 then Chat("coche au moins une qualité : vert, bleu ou violet."); return end
         AS.loaded = nil
         if not AS.hooked and hooksecurefunc then   -- une autre recherche (Auctionator, fenêtre du jeu) remplace la nôtre
@@ -3613,18 +4199,30 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         AS.want = {}
         for _, q in ipairs(list) do AS.want[q] = true end
         AS.keep = add and AS.time or nil   -- l'âge affiché reste celui de la partie la plus ancienne
+        AS.resumeAt = nil
+        AS.t0, AS.tB, AS.tF, AS.tS, AS.pages, AS.cut, AS.reused, AS.flip = GetTime(), nil, nil, nil, 0, nil, 0, nil
+        AS.prev = nil
         if not add then
+            if not full then   -- annonces déjà vérifiées il y a moins de 5 minutes : reprises si l'objet n'a pas bougé
+                AS.prev = {}
+                for _, x in ipairs(AS.snap or {}) do
+                    local t = AS.lotT[x.kid]
+                    if AS.lots[x.kid] and t and GetTime() - t < 300 then AS.prev[x.kid] = { min = x.min, qty = x.qty, lots = AS.lots[x.kid] } end
+                end
+            end
             AS.snap, AS.lots, AS.near, AS.have = {}, {}, {}, {}
-            local a, b = AS.Lvl()
-            AS.rng = a and { a, b } or nil   -- seuls ces niveaux sont lus ; une qualité ajoutée ensuite garde la même tranche
+            AS.kind, AS.segs = AS.Kind(), AS.Segs()   -- seuls ces niveaux sont lus ; une qualité ajoutée ensuite garde les mêmes
         end
         AS.rows, AS.vals, AS.all, AS.late, AS.count = {}, {}, {}, {}, 0
         AS.fi, AS.idx, AS.cur, AS.total, AS.lateAt, AS.todo, AS.queue = 1, 0, nil, 0, nil, 0, {}
         if not add then AS.time = nil end
+        AS.si, AS.got = 1, {}
         AS.diag = { dear = 0, noval = 0, other = 0, late = 0 }
         -- 1) les 24 composants, en une seule demande ; 2) toutes les armes et armures
         local keys = {}
-        if DB.source ~= "TSM" and C_AuctionHouse.SearchForItemKeys and C_AuctionHouse.MakeItemKey then
+        local readMats = full or not Hooks.live or (AS.matK or 0) >= 5 or GetTime() - (AS.matT or 0) > 1500
+        AS.matK = readMats and 1 or AS.matK + 1   -- relus au 1er scan, puis tous les 5 scans
+        if readMats and DB.source ~= "TSM" and C_AuctionHouse.SearchForItemKeys and C_AuctionHouse.MakeItemKey then
             AS.isMat = {}
             for _, id in ipairs(MATS) do keys[#keys + 1] = C_AuctionHouse.MakeItemKey(id); AS.isMat[id] = true end
         end
@@ -3636,17 +4234,79 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         else AS.Browse() end
     end
     function AS.Browse()
-        AS.state, AS.b0 = "browse", GetTime()
+        AS.state = "browse"
+        if AS.si == 1 then AS.b0 = GetTime() end
         local f, F = {}, Enum.AuctionHouseFilter
         for q = 2, 4 do
             local id = AS.want[q] and F and F[QN[q][2] .. "Quality"]
             if id then f[#f + 1] = id end
         end
-        local lo, hi = AS.Req()
-        if lo or hi then Log("scan HV limité : " .. AS.RngText(AS.rng) .. ", soit niveau requis " .. (lo or 0) .. " à " .. (hi or "max")) end
-        Ask("SendBrowseQuery", { searchString = "", sorts = {}, minLevel = lo, maxLevel = hi, filters = f, itemClassFilters = { { classID = 2 }, { classID = 4 } } })
+        local seg = AS.segs and AS.segs[AS.si]
+        local lo, hi = AS.Req(seg)
+        if lo or hi then Log("scan HV limité : " .. AS.RngText(seg) .. ", soit niveau requis " .. (lo or 0) .. " à " .. (hi or "max")) end
+        local cls = {}
+        if AS.kind ~= "a" then cls[1] = { classID = 2 } end
+        if AS.kind ~= "w" then cls[#cls + 1] = { classID = 4 } end
+        if AS.Any() and AS.si == 1 then Log("scan HV par compos " .. AS.MatKey() .. " : " .. AS.Names(AS.On()) .. ", " .. (AS.What() or "tout")) end
+        local so = Enum.AuctionHouseSortOrder and Enum.AuctionHouseSortOrder.Price
+        AS.top, AS.seenN, AS.lastP, AS.up, AS.down = so and AS.Top(seg) or nil, 0, nil, 0, 0
+        Ask("SendBrowseQuery", { searchString = "", sorts = so and { { sortOrder = so, reverseSort = DB.deSortRev and true or false } } or {}, minLevel = lo, maxLevel = hi, filters = f, itemClassFilters = cls })
         tick:SetScript("OnUpdate", Tick)
         RefreshDez()
+    end
+
+    -- « Acheter le suivant » : un clic ou un appui sur la touche = un seul achat, celui de la première ligne qui tient dans le budget
+    function AS.Live()
+        return state.deSess and Hooks.AHOpen() and dv and dv.view == "buy" and DB.tab == "de" and (frame:IsShown() or AS.mini) and true or false
+    end
+    function AS.Next()
+        local S = state.deSess
+        if not S or AS.Busy() then return end
+        local gold = GetMoney()
+        for _, e in ipairs(dv and dv.view == "buy" and dv.list or {}) do
+            if e.auc and not AS.gone[e.auc] and S.spent + e.ah <= S.budget and gold >= e.ah then return e end
+        end
+    end
+    function AS.Press()
+        if not AS.Live() then return end
+        AS.pressT = GetTime()
+        local e = AS.Next()
+        if e then Hooks.DezBuy(e)
+        elseif not Scanning() and dv.list and #dv.list > 0 then Chat("plus rien ne tient dans le budget de la session ou dans ton or.") end
+    end
+    -- La touche n'est prise que pendant une session, sur la page « Acheter », hors combat ; sinon elle garde son rôle normal
+    function AS.Bind()
+        if InCombatLockdown() then return end   -- interdit par le jeu en combat : refait à la seconde suivante
+        local want = DB.deKey and AS.Live() and not AS.capture and DB.deKey or nil
+        if AS.bound == want then return end
+        if not AS.kb then
+            AS.kb = CreateFrame("Button", "EtchebestCookMasterBuyNext", UIParent)
+            AS.kb:SetSize(1, 1); AS.kb:SetPoint("TOPLEFT", UIParent, "TOPLEFT", -10, 10)
+            AS.kb:RegisterForClicks("LeftButtonUp")
+            AS.kb:SetScript("OnClick", AS.Press)
+        end
+        ClearOverrideBindings(AS.kb)
+        if want then SetOverrideBindingClick(AS.kb, true, want, "EtchebestCookMasterBuyNext", "LeftButton") end
+        AS.bound = want
+    end
+    function AS.KeyText(k) return k and (GetBindingText and GetBindingText(k) or k) or nil end
+    function AS.NextText()
+        local e, k = AS.Next(), AS.KeyText(DB.deKey)
+        local b = state.deBuying
+        dv.nextB.text:SetText(b and "Achat de " .. b.e.name .. "..." or e and "Acheter : |c" .. Hooks.QHex(e.q) .. e.name .. "|r  " .. Money(e.ah) .. (k and "  |cffadb5c2[" .. k .. "]|r" or "") or "Rien à acheter")
+        dv.nextB:SetActive(e and not b and true or false)
+        dv.nextB:SetAlpha((e or b) and 1 or 0.5)
+    end
+    -- Chaque seconde : touche à jour, et prochaine annonce revérifiée d'avance (2 minutes après le dernier achat ou la dernière trouvaille)
+    function AS.Ready()
+        AS.Bind()
+        if not AS.Live() or AS.state ~= "done" or state.deBuying then return end
+        local e = AS.Next()
+        if not e then AS.nextAuc = nil; return end
+        if AS.nextAuc ~= e.auc then AS.nextAuc, AS.nextT = e.auc, GetTime() end
+        if GetTime() - math.max(AS.nextT or 0, AS.pressT or 0) > 120 then return end
+        for _, r in ipairs(frame:IsShown() and drows or {}) do if r:IsShown() and r.entry and (r:IsMouseOver() or r.act:IsMouseOver()) then return end end   -- la ligne survolée passe d'abord
+        Prep(e)
     end
 
     -- Scan automatique : 15 s (5 s pour les bleus seuls) après la fin d'un scan sans rien de rentable, on relance. L'achat reste toujours un clic.
@@ -3654,16 +4314,22 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
     function AS.AutoWhy()   -- nil si l'automatique peut tourner, sinon la raison
         local S = state.deSess
         if not DB.deAuto then return "off" end
-        if not S or not Hooks.AHOpen() or dv.view ~= "buy" or DB.tab ~= "de" or not frame:IsShown() then return "pause" end
+        if not S or not Hooks.AHOpen() or dv.view ~= "buy" or DB.tab ~= "de" or not (frame:IsShown() or AS.mini) then return "pause" end
         if #AS.On() == 0 then return "pause" end
         if S.spent >= S.budget then return "budget" end
         if (AS.autoN or 0) >= AS.MaxAuto() then return "max" end
     end
     function AS.Auto()
         C_Timer.After(1, AS.Auto)
+        if dv then AS.Ready() end
+        if AS.mini then AS.MiniPaint() end
+        if dv and AS.resumeAt and GetTime() >= AS.resumeAt and AS.state == "done" and not state.deBuying then
+            AS.resumeAt = nil
+            if AS.Live() then Verify() end
+        end
         if not dv or not DB.deAuto then AS.autoRun = nil; return end
         local why = AS.AutoWhy()
-        if why == "pause" or Scanning() or AS.state == "prep" or state.deBuying then return end
+        if why == "pause" or AS.Busy() or AS.state == "search" and not (#AS.rows > 0 and AS.autoRun) or AS.state == "prep" or state.deBuying then return end
         if #AS.rows > 0 then
             if AS.autoRun then
                 AS.autoRun, AS.autoN = nil, 0
@@ -3671,6 +4337,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
                 local v = DB.slotVol or 5   -- son de gros gain du Casino, à son volume
                 if v > 0 and PlaySoundFile then pcall(PlaySoundFile, MEDIA .. "sl_big" .. (v < 5 and "_" .. v or "") .. ".ogg", "Master") end
                 if FlashClientIcon then pcall(FlashClientIcon) end
+                pcall(AS.Deal)
             end
             AS.autoAt = math.max(AS.autoAt or 0, GetTime() + 5)   -- liste vidée : on laisse 5 s avant de repartir
             return
@@ -3696,6 +4363,149 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
     end
     C_Timer.After(1, AS.Auto)
 
+    -- Menu « Compos » : une ligne par tranche de niveaux, avec ce qu'elle donne, le prix HV et le nombre d'annonces rentables
+    function AS.MatTag(e)
+        local m = AS.Main(e.lots)
+        local _, _, _, _, icon = C_Item.GetItemInfoInstant(m or 0)
+        return icon and "  |T" .. icon .. ":14:14:0:0:64:64:5:59:5:59|t" or ""
+    end
+    function AS.Short(v)
+        if v >= 99950 then return math.floor(v / 10000 + 0.5) .. COIN_G end
+        if v >= 9950 then return (string.format("%.1f", v / 10000):gsub("%.0$", ""):gsub("%.", ",")) .. COIN_G end
+        if v >= 100 then return math.floor(v / 100 + 0.5) .. COIN_S end
+        return math.floor(v + 0.5) .. COIN_C
+    end
+    function AS.MatPaint()
+        local sel, n, tx = AS.Sel(), 0, ""
+        for k = 1, 11 do
+            if sel[k] then
+                n = n + 1
+                if sel[k] ~= true then
+                    local id = next(sel[k])
+                    local _, _, _, _, icon = C_Item.GetItemInfoInstant(id)
+                    if not next(sel[k], id) and icon then tx = "|T" .. icon .. ":14:14:0:0:64:64:5:59:5:59|t " end
+                end
+                tx = tx .. "Niv. " .. AS.RowText(k, true)
+                if k == 11 then tx = "Violets" end
+            end
+        end
+        dv.mBtn.text:SetText(n == 0 and "Compos" or n == 1 and tx or "Compos (" .. n .. ")")
+        dv.mBtn:SetActive(n > 0 or dv.mPop:IsShown())
+        if AS.mf then AS.mf.mat.text:SetText(dv.mBtn.text:GetText()); AS.mf.mat:SetActive(n > 0 or dv.mPop:IsShown()) end
+        if not dv.mPop:IsShown() then return end
+        for k, l in ipairs(dv.mPop.rows) do
+            local c = sel[k]
+            l.mark:SetShown(c == true)
+            local m = state.deSess and AS.cnt and AS.cnt[k] or 0
+            l.n:SetText(m > 0 and m or "")
+            for _, x in ipairs(l.cells) do
+                local p = GetAHPrice(x.id, "sell")
+                local _, _, _, _, icon = C_Item.GetItemInfoInstant(x.id)
+                x.icon:SetTexture(icon or 134400)
+                x.price:SetText(p and AS.Short(p) or "|cff8b919c?|r")
+                local on = type(c) == "table" and c[x.id]
+                x.mark:SetShown(on and true or false)
+            end
+        end
+        dv.mPop.all:SetActive(n == 0)
+    end
+    -- k : tranche ; id : une seule compo de cette tranche (nil = toute la tranche) ; only : oublie le reste ; sans rien : tout afficher
+    function AS.MatPick(k, id, only)
+        local sel = AS.Sel()
+        if not k then wipe(sel); Changed(); return end
+        local c = sel[k]
+        if only then wipe(sel); c = nil end
+        if not id then sel[k] = c ~= true or nil
+        else
+            c = type(c) == "table" and c or {}
+            c[id] = not c[id] or nil
+            sel[k] = next(c) and c or nil
+        end
+        Changed()
+    end
+    function AS.MatTip(x)
+        local T = EtchebestCookMasterTip
+        T:SetOwner(x, "ANCHOR_RIGHT")
+        if x.id then
+            T:AddLine(ItemName(x.id), 1, 1, 1)
+            local p = GetAHPrice(x.id, "sell")
+            T:AddDoubleLine("Prix HV", p and Money(p) or "inconnu", 0.7, 0.7, 0.7, 1, 1, 1)
+            local f = AS.From(x.k, x.id)
+            for q = 2, 4 do
+                local w, a
+                for _, e in ipairs(f.set) do if e[1] == q then w, a = w or e[2], a or not e[2] end end
+                if w or a then
+                    local col = ({ [2] = { 0.12, 1, 0 }, [3] = { 0.29, 0.64, 1 }, [4] = { 0.78, 0.49, 1 } })[q]
+                    T:AddLine((w and a and "Objets " .. ({ [2] = "verts", [3] = "bleus", [4] = "violets" })[q] or (w and "Armes " or "Armures ") .. ({ [2] = "vertes", [3] = "bleues", [4] = "violettes" })[q]), col[1], col[2], col[3])
+                end
+            end
+            T:AddLine(f.rare and "Cette compo n'est jamais la plus probable : les objets cherchés n'en donnent qu'environ une fois sur cinq." or "Cherche les objets de cette tranche qui la donnent le plus souvent ; ils peuvent aussi en donner une autre.", 0.8, 0.8, 0.8, true)
+        else
+            T:AddLine(x.k == 11 and "Violets de niveau 56 et plus" or "Objets de niveau " .. AS.RowText(x.k), 1, 1, 1)
+            T:AddLine("Cherche tous les objets rentables de cette tranche, quelle que soit leur couleur.", 0.8, 0.8, 0.8, true)
+            T:AddLine("C'est le niveau de l'objet, pas celui demandé pour le porter.", 0.8, 0.8, 0.8, true)
+        end
+        T:AddLine("Clic : ajouter ou enlever. Clic droit : seulement " .. (x.id and "celle-ci." or "cette tranche."), 1, 0.7, 0.36, true)
+        T:Show()
+    end
+    function AS.BuildMats(head, dv)
+        local b = FlatButton(head, 110, 20, "Compos"); b:SetPoint("LEFT", dv.hn, "RIGHT", 10, 0); dv.mBtn = b
+        local p = CreateFrame("Frame", nil, dv, "BackdropTemplate"); dv.mPop = p
+        p:SetSize(486, 374); p:SetPoint("TOPLEFT", head, "BOTTOMLEFT", 47, -3); p:SetFrameStrata("DIALOG"); p:EnableMouse(true); p:Hide()
+        Skin(p, { 0.115, 0.125, 0.14, 1 }, { 0.33, 0.35, 0.39, 1 })
+        local function Head(x, t, r)
+            local l = Label(p, 10, C.accent, r and "RIGHT" or "LEFT"); l:SetPoint(r and "TOPRIGHT" or "TOPLEFT", x, -13); l:SetText(t)
+            OnAccent(function() l:SetTextColor(unpack(C.accent)) end)
+        end
+        Head(21, "NIVEAU"); Head(103, "POUSSIÈRE"); Head(185, "ESSENCE"); Head(335, "ÉCLAT"); Head(-21, "ANNONCES", true)
+        p.rows = {}
+        local hide = function() EtchebestCookMasterTip:Hide() end
+        for k, r in ipairs(AS.ROWS) do
+            local function Mark(w, h, lv)   -- cadre orange, sous le texte, montré seulement quand c'est choisi
+                local g = FlatButton(p, w, h, ""); g:EnableMouse(false); g:SetActive(true); g:SetFrameLevel(p:GetFrameLevel() + lv); g:Hide()
+                return g
+            end
+            local l = CreateFrame("Button", nil, p); l:SetSize(464, 27); l:SetPoint("TOPLEFT", 11, -(31 + (k - 1) * 27)); l.k, l.cells = k, {}
+            l:SetFrameLevel(p:GetFrameLevel() + 5)
+            if k % 2 == 0 then local z = l:CreateTexture(nil, "BACKGROUND", nil, -2); z:SetAllPoints(); z:SetColorTexture(1, 1, 1, 0.045) end
+            local lh = l:CreateTexture(nil, "HIGHLIGHT"); lh:SetAllPoints(); lh:SetColorTexture(1, 1, 1, 0.05)
+            l.mark = Mark(464, 27, 1); l.mark:SetPoint("CENTER", l)
+            l.t = Label(l, 13, k == 11 and { 0.78, 0.49, 1, 1 } or C.text, "LEFT"); l.t:SetPoint("LEFT", 10, 0); l.t:SetText(AS.RowText(k))
+            l.n = Label(l, 12, { 1, 0.83, 0.42, 1 }, "RIGHT"); l.n:SetPoint("RIGHT", -10, 0)
+            l:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+            l:SetScript("OnClick", function(self, btn) AS.MatPick(self.k, nil, btn == "RightButton") end)
+            l:HookScript("OnEnter", AS.MatTip); l:HookScript("OnLeave", hide)
+            for c = 3, 6 do
+                if r[c] then
+                    local x = CreateFrame("Button", nil, l); x:SetSize(72, 22); x:SetPoint("LEFT", ({ [3] = 88, [4] = 170, [5] = 244, [6] = 320 })[c], 0)
+                    x.k, x.id = k, r[c]
+                    x.mark = Mark(72, 23, 2); x.mark:SetPoint("CENTER", x)
+                    x.icon = x:CreateTexture(nil, "ARTWORK"); x.icon:SetSize(18, 18); x.icon:SetPoint("LEFT", 3, 0); x.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+                    x.hv = x:CreateTexture(nil, "HIGHLIGHT"); x.hv:SetAllPoints(); x.hv:SetColorTexture(1, 1, 1, 0.10)
+                    x.price = Label(x, 11, C.text, "LEFT"); x.price:SetPoint("LEFT", x.icon, "RIGHT", 5, 0)
+                    x:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+                    x:SetScript("OnClick", function(self, btn) AS.MatPick(self.k, self.id, btn == "RightButton") end)
+                    x:SetScript("OnEnter", AS.MatTip); x:SetScript("OnLeave", hide)
+                    l.cells[#l.cells + 1] = x
+                end
+            end
+            p.rows[k] = l
+        end
+        local all = FlatButton(p, 110, 22, "Tout afficher"); all:SetPoint("BOTTOMRIGHT", -11, 11); all:SetScript("OnClick", function() AS.MatPick() end); p.all = all
+        local cl = Label(p, 11, C.chalk, "LEFT"); cl:SetPoint("BOTTOMLEFT", 21, 16); cl:SetText("Clic sur la ligne : toute la tranche. Sur une icône : juste elle.")
+        b:SetScript("OnClick", function() p:SetShown(not p:IsShown()); AS.MatPaint() end)
+        b:HookScript("OnEnter", function(self)
+            local T = EtchebestCookMasterTip
+            T:SetOwner(self, "ANCHOR_TOP"); T:AddLine("Chercher par niveau et compo", 1, 1, 1)
+            T:AddLine("Choisis une tranche de niveaux, ou une compo précise : le scan ne lit que ça, quelle que soit la couleur. Vert, Bleu et Violet ne comptent plus tant que quelque chose est choisi.", 0.8, 0.8, 0.8, true); T:Show()
+        end)
+        b:HookScript("OnLeave", hide)
+        -- un clic ailleurs ferme le menu
+        p:SetScript("OnEvent", function() if p:IsShown() and not p:IsMouseOver() and not b:IsMouseOver() and not (AS.mini and AS.mf.mat:IsMouseOver()) then p:Hide(); AS.MatPaint() end end)
+        pcall(p.RegisterEvent, p, "GLOBAL_MOUSE_DOWN")
+        dv.buyUI[#dv.buyUI + 1] = b
+    end
+
     -- Achat en un clic. Une annonce a un prix fixe : on achète exactement celle affichée, ou rien.
     -- La somme est réservée sur le budget dès le clic, et rendue seulement si l'achat échoue.
     local function BuyEnd(ok, msg)
@@ -3709,27 +4519,35 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             if S then S.n, S.gain = S.n + 1, S.gain + b.e.gain end
             local l = DB.deBuys
             l[#l + 1] = { t = time(), id = b.e.id, link = b.e.link, q = b.e.q, price = b.e.ah, de = b.e.de }
-            while #l > 500 do table.remove(l, 1) end
+            while #l > 2000 do table.remove(l, 1) end
         elseif S then S.spent = S.spent - b.e.ah end
         Log("achat dez : " .. b.e.name .. " " .. b.e.ah .. " -> " .. (ok and "acheté" or "échec") .. (S and string.format(" (budget %d / %d)", S.spent, S.budget) or ""))
         if msg then Chat(msg) end
+        pcall(AS.BuyFx, b.e, not ok and (ok == false and "Déjà vendu" or "Pas acheté") or nil)
         RefreshDez()
         HoverPrep()
+        C_Timer.After(0.2, AS.Ready)
     end
     local function Buy(e)
         local S = state.deSess
         if not S or not e.auc or state.deBuying or GetTime() < (state.deBuyLock or 0) then return end
         if not Hooks.AHOpen() then Chat("l'hôtel des ventes est fermé."); return end
-        if Scanning() then Chat("attends la fin du scan pour acheter."); return end
+        if AS.Busy() then Chat("attends la fin du scan pour acheter."); return end
         if S.spent + e.ah > S.budget then
             Log("achat refusé : budget (" .. S.spent .. " + " .. e.ah .. " > " .. S.budget .. ")")
             Chat("il reste " .. Money(S.budget - S.spent) .. " dans le budget de la session, pas assez pour cet objet. « Terminer » permet d'en choisir un autre, sans rescanner.")
             return
         end
         if GetMoney() < e.ah then Chat("pas assez d'or."); return end
+        if AS.state == "search" then   -- la vérification s'arrête le temps d'acheter, et reprend seule 4 s après le dernier appui
+            AS.state, AS.pending, AS.waiting, AS.resumeAt = "done", nil, nil, GetTime() + 4
+            tick:SetScript("OnUpdate", nil)
+            AS.Bar()
+        elseif AS.resumeAt then AS.resumeAt = GetTime() + 4 end
         if AS.state == "prep" then return end            -- vérification en cours, prête dans un instant
         if not Fresh(e) then Prep(e); return end
         if C_AuctionHouse.IsThrottledMessageSystemReady and not C_AuctionHouse.IsThrottledMessageSystemReady() then return end
+        Hooks.AnimEnd("row"); Hooks.AnimEnd("buy")   -- achat suivant : tout est remis en place
         local b = { e = e, before = GetMoney() }
         state.deBuying = b
         S.spent = S.spent + e.ah
@@ -3745,6 +4563,8 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         end)
     end
     Hooks.DezBuyState = function() return AS end
+    Hooks.DezBuy = Buy
+    Hooks.QHex = QHex
 
     aev:SetScript("OnEvent", function(_, event, a1, a2)
         local b = state.deBuying
@@ -3757,6 +4577,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
                 if S.n > 0 then Chat(string.format("session dez terminée : %d achat%s, %s dépensés. Récupère les objets dans ta boîte aux lettres.", S.n, S.n > 1 and "s" or "", Money(S.spent))) end
             end
             ScanStop(next(AS.have) and "done" or "idle")   -- le scan reste en mémoire
+            AS.MiniOff()
         elseif b and (event == "PLAYER_MONEY" or event == "AUCTION_HOUSE_PURCHASE_COMPLETED") then
             if a1 == b.e.auc and event ~= "PLAYER_MONEY" or b.before - GetMoney() >= b.e.ah then BuyEnd(true) end
         elseif event == "PLAYER_MONEY" then
@@ -3779,7 +4600,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
                 if _G[g] and not (issecretvalue and issecretvalue(a2)) and a2 == _G[g] then BuyEnd(false, "« " .. b.e.name .. " » : achat impossible, annonce retirée de la liste."); break end
             end
         elseif event == "AUCTION_HOUSE_BROWSE_FAILURE" then
-            if AS.state == "mats" and AS.waiting then AS.Browse()
+            if AS.state == "mats" and AS.waiting then AS.matK = 5; AS.Browse()
             elseif AS.state == "browse" then ScanStop("idle", "le scan de l'HV a échoué, réessaie.") end
         elseif AS.state == "mats" and AS.waiting and (event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" or event == "AUCTION_HOUSE_BROWSE_RESULTS_ADDED") then
             local n, live = 0, {}
@@ -3788,16 +4609,37 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
                 if id and AS.isMat[id] and r.minPrice and r.minPrice > 0 then n = n + 1; live[id] = { p = r.minPrice, t = GetTime() } end
             end
             if n == 0 and not C_AuctionHouse.HasFullBrowseResults() then Ask("RequestMoreBrowseResults"); return end
-            if n > 0 then Hooks.live = live; AS.matN = n end
+            if n > 0 then Hooks.live = live; AS.matN = n; AS.matT = GetTime() else AS.matK = 5 end
             Log(string.format("prix des compos relus : %d sur %d", n, #MATS))
             AS.Browse()
         elseif AS.state == "browse" and AS.waiting and (event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" or event == "AUCTION_HOUSE_BROWSE_RESULTS_ADDED") then
             local res = C_AuctionHouse.GetBrowseResults() or {}
-            AS.total = #res
-            if C_AuctionHouse.HasFullBrowseResults() then
-                DB.deScanN[AS.Key()] = #res
+            AS.total = #AS.got + #res
+            AS.pages = (AS.pages or 0) + 1
+            local all = C_AuctionHouse.HasFullBrowseResults()
+            local far = not all and AS.TooDear(res)
+            if far == "sens" then   -- du plus cher au moins cher : on redemande dans l'autre sens, et on s'en souvient
+                DB.deSortRev, AS.flip, AS.waiting = not DB.deSortRev, true, nil
+                Log("l'HV trie à l'envers : sens corrigé pour les prochains scans")
+                AS.Browse()
+                return
+            elseif far then all = true; AS.cut = (AS.cut or 0) + 1 end
+            if all then
+                for _, r in ipairs(res) do if r.itemKey then AS.got[#AS.got + 1] = r end end
+                if AS.segs and AS.segs[AS.si + 1] then   -- tranche suivante
+                    AS.si, AS.waiting = AS.si + 1, nil
+                    AS.Browse()
+                    return
+                end
+                DB.deScanN[AS.Key()] = AS.total
+                AS.tB, AS.lateN, AS.lateT = GetTime(), nil, nil
+                local seen = {}
                 AS.all, AS.state, AS.waiting, AS.lateEnd, AS.lateAt = {}, "filter", nil, GetTime() + 25, nil
-                for _, r in ipairs(res) do if r.itemKey then AS.all[#AS.all + 1] = r end end
+                for _, r in ipairs(AS.got) do
+                    local id = KeyID(r.itemKey)
+                    if not seen[id] then seen[id] = true; AS.all[#AS.all + 1] = r end
+                end
+                AS.got = {}
             else Ask("RequestMoreBrowseResults") end
             RefreshDez()
         elseif (AS.state == "search" or AS.state == "prep") and AS.waiting and event == "ITEM_SEARCH_RESULTS_UPDATED" and type(a1) == "table" and KeyID(a1) == KeyID(AS.cur.key) then
@@ -3882,7 +4724,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             local l = DB.deBuys
             b = { t = time(), id = id, link = link, q = P.e and P.e.q or nil, de = P.e and P.e.de or nil }
             l[#l + 1] = b
-            while #l > 500 do table.remove(l, 1) end
+            while #l > 2000 do table.remove(l, 1) end
         end
         b.dt, b.got, b.val = time(), got, BL.Value(got)
         -- vert donnant poussière ou essence : quantité comparée à la normale, pour mesurer le Récupérateur
@@ -3991,13 +4833,21 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         end
         BL.P = P
     end
+    function BL.InPer(t, today, now)
+        local p = dv.per
+        if not p then return true end
+        now = now or time()
+        if p == 1 then return date("%d/%m/%Y", t) == (today or date("%d/%m/%Y")) end
+        if p == "h" then return date("%d/%m/%Y", t) == date("%d/%m/%Y", now - 86400) end
+        return now - t < p * 86400
+    end
     -- Lignes affichées et totaux de la période choisie
     function BL.List()
         local out, T = {}, { n = 0, paid = 0, got = 0, loot = 0, lootV = 0, wait = 0, waitV = 0, unk = 0 }
         local today, now = date("%d/%m/%Y"), time()
         for i, b in ipairs(DB.deBuys) do
             local t = b.dt or b.t
-            if not dv.per or dv.per == 1 and date("%d/%m/%Y", t) == today or dv.per == 7 and now - t < 7 * 86400 then
+            if BL.InPer(t, today, now) and (not dv.logQ or (b.q or select(3, C_Item.GetItemInfo(b.link or b.id)) or 2) == dv.logQ) then
                 if b.dt and not b.val and b.got and #b.got > 0 then b.val = BL.Value(b.got) end
                 local name, _, q = C_Item.GetItemInfo(b.link or b.id)
                 local _, _, _, _, icon = C_Item.GetItemInfoInstant(b.id)
@@ -4008,6 +4858,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
                     e.gain = b.val - b.price
                     e.rate = b.price > 0 and e.gain / b.price * 100 or nil
                     T.n, T.paid, T.got = T.n + 1, T.paid + b.price, T.got + b.val
+                    if e.gain > 0 then T.win = (T.win or 0) + 1 end
                 elseif b.dt and not b.val then T.unk = T.unk + 1
                 elseif b.dt then T.loot, T.lootV = T.loot + 1, T.lootV + b.val
                 else T.wait, T.waitV = T.wait + 1, T.waitV + b.price end
@@ -4036,10 +4887,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
     end
     function BL.Info()
         local T, o = BL.T, {}
-        if T.n > 0 then
-            o[1] = string.format("%d dez : payé %s, reçu %s", T.n, Money(T.paid), Money(T.got))
-            o[2] = "bénéfice " .. (T.got > T.paid and "|cff4ade80+|r" or "") .. Profit(T.got - T.paid)
-        end
+        if T.n > 0 then o[1] = string.format("%s%s estimé en %d dez, %d gagnant%s, %s%s par dez", T.got > T.paid and "+" or "", Profit(T.got - T.paid), T.n, T.win or 0, (T.win or 0) > 1 and "s" or "", T.got >= T.paid and "+" or "", Profit(math.floor((T.got - T.paid) / T.n + 0.5))) end   -- bénéfice, payé et reçu sont dans le cadre au-dessus de la liste
         if T.wait > 0 then o[#o + 1] = string.format("%d à dez (payé %s)", T.wait, Money(T.waitV)) end
         if T.loot > 0 then o[#o + 1] = string.format("%d non acheté%s : %s", T.loot, T.loot > 1 and "s" or "", Money(T.lootV)) end
         if T.unk > 0 then o[#o + 1] = T.unk .. " sans valeur, non compté" .. (T.unk > 1 and "s" or "") end
@@ -4251,6 +5099,326 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         return ok and h or nil
     end
     -- Ambiance néon : rose et bleu ; le bleu devient doré pendant le BONUS
+    -----------------------------------------------------------------
+    -- Effets du Casino : étincelles, ondes, éclairs, lasers, pièces. Rien ici ne retarde le sort ni le bouton
+    -----------------------------------------------------------------
+    -- Repère : le centre de la machine. Chaque effet emprunte une texture à la réserve et la rend à la fin.
+    local X = { p = {}, free = {}, shake = 0, ca = 0, lz = 0, com = {}, smoke = {}, neon = {} }
+    SL.X = X
+    function X.On() return DB.animations ~= false and X.f and SL.f:IsVisible() end
+    function X.Add(o)
+        if #X.p >= 180 or not X.On() then return end
+        local t = table.remove(X.free) or X.f:CreateTexture(nil, "OVERLAY")
+        t:SetTexture(o.tex); t:SetBlendMode(o.solid and "BLEND" or "ADD"); t:SetDesaturated(o.gray or false)
+        if t.SetRotation then t:SetRotation(0) end
+        local c = o.tc
+        if c then t:SetTexCoord(c[1], c[2], c[3], c[4]) else t:SetTexCoord(0, 1, 0, 1) end
+        local k = o.c or { 1, 1, 1 }
+        t:SetVertexColor(k[1], k[2], k[3], 1); t:Hide()
+        o.t, o.age = t, -(o.wait or 0)
+        X.p[#X.p + 1] = o
+        return o
+    end
+    function X.Spark(x, y, n, c, v, a0, a1)   -- angles en radians, sens inverse des aiguilles
+        for _ = 1, n do
+            local a = (a0 or 0) + math.random() * ((a1 or 2 * math.pi) - (a0 or 0))
+            local q = v * (0.25 + math.random())
+            X.Add({ k = "s", tex = MEDIA .. "sl_streak.tga", x = x, y = y, vx = math.cos(a) * q, vy = math.sin(a) * q, d = 0.35 + math.random() * 0.5, c = math.random() < 0.3 and { 1, 1, 1 } or c })
+        end
+    end
+    function X.Ring(x, y, r, c, d, wait) X.Add({ k = "r", tex = MEDIA .. "sl_ring.tga", x = x, y = y, r = r, c = c, d = d or 0.55, wait = wait }) end
+    function X.Flash(x, y, r, c, d) X.Add({ k = "f", tex = MEDIA .. "sl_halo.tga", x = x, y = y, r = r, c = c, d = d or 0.4 }) end
+    -- Une icône en neuf morceaux ; f(morceau) lui donne sa trajectoire
+    function X.Shards(icon, x, y, size, f)
+        for i = 0, 2 do
+            for j = 0, 2 do
+                local u, v, o = 0.08 + i * 0.28, 0.08 + j * 0.28, { k = "i", tex = icon, solid = true, w = size / 3 }
+                o.tc, o.x, o.y = { u, u + 0.28, v, v + 0.28 }, x + (i - 1) * size / 3, y + (1 - j) * size / 3
+                f(o, i, j); X.Add(o)
+            end
+        end
+    end
+    function X.Total()   -- centre de l'écran « Tes gains », dans le repère de la machine
+        local N = Hooks.Num
+        local a, b = SL.totG:GetCenter(); local c, d = SL.cab:GetCenter()
+        local s, t = N(SL.totG:GetEffectiveScale()) or 1, N(SL.cab:GetEffectiveScale()) or 1
+        if not (N(a) and N(b) and N(c) and N(d)) or t == 0 then return 420, 130 end
+        return (a * s - c * t) / t, (b * s - d * t) / t
+    end
+    function X.Cx()   -- où tombe le résultat : la case allumée, sinon le milieu
+        if SL.g ~= 1 then return 0 end
+        for i, t in ipairs(SL.tl) do if t:IsShown() and SL.out and t.id == SL.out.k then return (i - ((SL.nT or 1) + 1) / 2) * 172 end end
+        return 0
+    end
+    function X.Col(id)   -- couleur de la compo : poussière, essence, éclat, cristal
+        if id == 20725 then return { 0.78, 0.49, 1 } end
+        for i, m in ipairs(MATS) do if m == id then return i <= 5 and { 0.45, 0.80, 1 } or i <= 15 and { 0.35, 1, 0.66 } or { 1, 0.42, 0.84 } end end
+        return { 0.45, 0.80, 1 }
+    end
+    function X.Per(q)   -- point du tour du cadre, q de 0 à 1, dans le sens des aiguilles depuis le coin en haut à gauche
+        q = (q % 1) * 1620
+        if q < 560 then return q - 280, 125 end
+        if q < 810 then return 280, 125 - (q - 560) end
+        if q < 1370 then return 280 - (q - 810), -125 end
+        return -280, -125 + (q - 1370)
+    end
+    function X.Clear()
+        for i = #X.p, 1, -1 do local t = X.p[i].t; t:Hide(); X.free[#X.free + 1] = t; X.p[i] = nil end
+        local signed = X.sign
+        X.big, X.link, X.sus, X.sign, X.flick, X.shake = nil, nil, nil, nil, nil, 0
+        if not X.f then return end
+        X.bigF:Hide(); X.shade:SetAlpha(0); SL.neon:SetAlpha(1); SL.neonG:SetAlpha(0.55)
+        for _, t in ipairs(X.arc) do t:Hide() end
+        for _, t in ipairs(X.neon) do t:Hide() end
+        for _, h in ipairs(X.head) do h:Hide() end
+        SL.cab:SetPoint("TOP", 0, -66)
+        if signed then SL.bon = nil; SL.Frame() end
+    end
+    function X.Build()
+        X.f = CreateFrame("Frame", nil, SL.m); X.f:SetPoint("TOPLEFT", SL.cab, "TOPLEFT"); X.f:SetPoint("BOTTOMRIGHT", SL.cab, "BOTTOMRIGHT"); X.f:SetFrameLevel(SL.top:GetFrameLevel() + 4)
+        for i = 1, 20 do local t = X.f:CreateTexture(nil, "BACKGROUND"); t:SetTexture(MEDIA .. "sl_halo.tga"); t:SetBlendMode("ADD"); X.com[i] = t end
+        -- néon de charge : deux traits qui partent du bas et se rejoignent en haut
+        for i = 1, 6 do local t = X.f:CreateTexture(nil, "ARTWORK"); t:SetTexture(FLAT); t:SetBlendMode("ADD"); PaintTex(t, 1, 0.75, 0.90, 1); t:Hide(); X.neon[i] = t end
+        X.head = {}
+        for i = 1, 2 do local t = X.f:CreateTexture(nil, "ARTWORK", nil, 1); t:SetTexture(MEDIA .. "sl_halo.tga"); t:SetBlendMode("ADD"); t:SetSize(60, 60); PaintTex(t, 1, 0.5, 0.8, 1); t:Hide(); X.head[i] = t end
+        X.arc = {}
+        for i = 1, 14 do local t = X.f:CreateTexture(nil, "ARTWORK", nil, 2); t:SetTexture(MEDIA .. "sl_arc.tga"); t:SetBlendMode("ADD"); t:Hide(); X.arc[i] = t end
+        -- grosse compo au centre
+        local b = CreateFrame("Frame", nil, X.f); b:SetSize(1, 1); b:SetPoint("CENTER"); b:SetFrameLevel(X.f:GetFrameLevel()); b:Hide(); X.bigF = b
+        b.ray = b:CreateTexture(nil, "BACKGROUND", nil, 1); b.ray:SetTexture(MEDIA .. "sl_ray.tga"); b.ray:SetBlendMode("ADD"); b.ray:SetPoint("CENTER")
+        b.halo = b:CreateTexture(nil, "BACKGROUND", nil, 2); b.halo:SetTexture(MEDIA .. "sl_halo.tga"); b.halo:SetBlendMode("ADD"); b.halo:SetPoint("CENTER")
+        b.edge = b:CreateTexture(nil, "BORDER"); b.edge:SetTexture(FLAT); b.edge:SetPoint("CENTER")
+        b.icon = b:CreateTexture(nil, "ARTWORK"); b.icon:SetPoint("CENTER"); b.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        -- voile sombre derrière la machine, pour le suspense
+        local sh = CreateFrame("Frame", nil, SL.wallF); sh:SetAllPoints(); X.shade = sh
+        local st = sh:CreateTexture(nil, "OVERLAY"); st:SetAllPoints(); st:SetColorTexture(0.02, 0.01, 0.04, 1); sh:SetAlpha(0)
+        for i = 1, 5 do
+            local t = SL.wallF:CreateTexture(nil, "ARTWORK"); t:SetTexture(MEDIA .. "sl_halo.tga"); t:SetBlendMode("ADD")
+            t:SetSize(360, 260); X.smoke[i] = { t = t, x = math.random(), y = 0.1 + i * 0.16, v = 0.010 + math.random() * 0.016 }
+            if i % 2 == 0 then PaintTex(t, 1, 0.31, 0.69, 0.07) else PaintTex(t, 0.16, 0.66, 1, 0.07) end
+        end
+    end
+    -- L'objet éclate et ses morceaux filent dans la machine
+    function X.Start(e)
+        X.Clear()
+        if not X.On() then return end
+        X.Ring(0, 181, 60, { 1, 1, 1 }, 0.35); X.Spark(0, 181, 14, { 1, 0.56, 0.80 }, 330)
+        X.Shards(e.icon, 0, 181, 42, function(o, i, j)
+            local x = SL.g == 3 and ((i + j) % 3 - 1) * 172 or 0
+            o.a, o.to, o.r, o.ph = { o.x, o.y }, { x, 0 }, 40 + math.random() * 60, math.random() * 6
+            o.w, o.d, o.wait = 20, 0.6 + math.random() * 0.25, math.random() * 0.25
+        end)
+    end
+    -- Le cadre se remplit pendant le sort : k de 0 à 1
+    function X.Charge(k)
+        if not X.On() then return end
+        local L = k * 810
+        for side = 0, 1 do
+            local s, n = side == 0 and -1 or 1, side * 3
+            local a, b, c = math.min(280, L), math.max(0, math.min(250, L - 280)), math.max(0, L - 530)
+            local t = X.neon[n + 1]; t:ClearAllPoints(); t:SetPoint(s < 0 and "RIGHT" or "LEFT", X.f, "BOTTOM", 0, 0); t:SetSize(math.max(1, a), 4); t:SetShown(a > 0)
+            t = X.neon[n + 2]; t:ClearAllPoints(); t:SetPoint("BOTTOM", X.f, s < 0 and "BOTTOMLEFT" or "BOTTOMRIGHT", 0, 0); t:SetSize(4, math.max(1, b)); t:SetShown(b > 0)
+            t = X.neon[n + 3]; t:ClearAllPoints(); t:SetPoint(s < 0 and "LEFT" or "RIGHT", X.f, s < 0 and "TOPLEFT" or "TOPRIGHT", 0, 0); t:SetSize(math.max(1, c), 4); t:SetShown(c > 0)
+            local x, y
+            if L < 280 then x, y = s * L, -125 elseif L < 530 then x, y = s * 280, -125 + (L - 280) else x, y = s * (280 - (L - 530)), 125 end
+            local h = X.head[side + 1]; h:SetPoint("CENTER", X.f, "CENTER", x, y); h:Show()
+            if math.random() < 0.35 then X.Spark(x, y, 1, { 1, 0.56, 0.80 }, 220) end
+        end
+    end
+    -- Le sort est fini : le néon claque
+    function X.Snap()
+        for _, t in ipairs(X.neon) do t:Hide() end
+        for _, h in ipairs(X.head) do h:Hide() end
+        if not X.On() then return end
+        X.Ring(0, 125, 300, { 1, 0.56, 0.80 }, 0.5); X.Spark(0, 125, 24, { 1, 0.56, 0.80 }, 460); X.shake = 3
+    end
+    -- Un rouleau vient de s'arrêter : chacun tape plus fort que le précédent (i = 0 : les deux autres jeux)
+    function X.Hit(i)
+        if not X.On() or not SL.out then return end
+        local c, x, n = X.Col(SL.out.k), i > 0 and (i - 2) * 172 or X.Cx(), i > 0 and i or 3
+        X.col = c; SL.Frame()
+        X.shake = 2 + n * 2
+        X.Flash(x, 0, 150, c, 0.45); X.Ring(x, 0, 80 + n * 26, c, 0.45)
+        X.Spark(x, -99, 8 + n * 4, c, 430, 0, math.pi); X.Spark(x, 99, 5 + n * 3, c, 280, math.pi, 2 * math.pi)
+        if i == 2 then X.link = 1; if SL.out.tier == "big" or SL.out.tier == "jack" then X.sus = true; SL.r1:SetText("Attends..."); SL.r1:SetTextColor(1, 0.86, 0.54, 1) end end
+        if i == 3 then X.sus = nil end
+    end
+    function X.Sign(text, c, hold)   -- l'enseigne s'écrit lettre par lettre, puis redevient CASINO
+        local l = {}
+        for ch in text:gmatch("[%z\1-\127\194-\244][\128-\191]*") do l[#l + 1] = ch end
+        X.sign = { l = l, n = 0, t = 0, c = c, hold = hold }
+    end
+    -- Le résultat est affiché
+    function X.End(o, coins)
+        X.link, X.sus = nil, nil
+        for _, t in ipairs(X.arc) do t:Hide() end
+        if not X.On() then return end
+        local tier, x, c = o.tier, X.cxEnd or 0, X.Col(o.k)
+        local big = tier == "big" or tier == "jack"
+        if tier == "lose" then   -- court-circuit : l'enseigne grésille, les compos tombent en morceaux
+            X.shake, X.flick = 6, 0
+            local n = SL.g == 3 and 3 or 1
+            for r = 1, n do
+                X.Shards(SL.Icon(o.k), n == 3 and (r - 2) * 172 or x, 0, 62, function(p, i)
+                    p.vx, p.vy, p.g, p.gray, p.d, p.wait = (i - 1) * 46 + math.random(-30, 30), 60 + math.random() * 90, 620, true, 0.8 + math.random() * 0.3, (r - 1) * 0.05
+                end)
+            end
+            for i = 0, 3 do X.Add({ k = "z", tex = FLAT, d = 0.01, wait = i * 0.18, f = function() X.Spark(math.random(-110, 110), 150, 7, { 1, 0.85, 0.63 }, 240, math.pi, 2 * math.pi) end }) end
+            return
+        end
+        if big then c = SL.GOLD end
+        X.big = { t = 0, d = big and 2.6 or 1.5, c = c, x = x, z = big and 118 or 96, jack = tier == "jack" }
+        X.bigF.icon:SetTexture(SL.Icon(o.k))
+        X.shake = big and 12 or 6
+        X.Ring(x, 0, big and 260 or 190, c, 0.6, 0.12); X.Spark(x, 0, big and 60 or 26, c, big and 760 or 520)
+        if big then
+            X.Ring(x, 0, 300, SL.PINK, 0.75, 0.22); X.Ring(x, 0, 340, SL.CYAN, 0.9, 0.36)
+            X.Sign(tier == "jack" and "JACKPOT" or "GROS LOT", SL.GOLD, 1.9)
+            for i = 0, 5 do
+                X.Add({ k = "b", tex = MEDIA .. "sl_beam.tga", x = -340 + i * 136, y = 215, a = -math.pi / 2, ph = i * 1.7, r = 620, d = 2.2, c = ({ SL.CYAN, SL.PINK, SL.GOLD })[i % 3 + 1] })
+            end
+            for _ = 1, 34 do X.Add({ k = "c", tex = MEDIA .. "sl_coin.tga", solid = true, x = math.random(-340, 340), y = 230 + math.random(60), vx = math.random(-30, 30), vy = -60 - math.random(110), g = 300, w = 11 + math.random(6), sp = 6 + math.random() * 9, ph = math.random() * 6, d = 1.2, wait = math.random() * 1.4 }) end
+        end
+        if (o.gain or 0) > 0 then   -- les pièces volent jusqu'au total
+            local tx, ty = X.Total()
+            for i = 1, math.max(6, coins) do
+                local x1, y1 = x + math.random(-30, 30), math.random(-10, 10)
+                X.Add({ k = "c", tex = MEDIA .. "sl_coin.tga", solid = true, a = { x1, y1 }, b = { x1 + (tx - x1) * (0.2 + math.random() * 0.5), math.max(y1, ty) + 20 + math.random(110) }, to = { tx + math.random(-60, 60), ty }, w = 14, sp = 9 + math.random() * 8, ph = math.random() * 6,
+                    d = 0.6 + math.random() * 0.2, wait = 0.15 + i * 0.035, last = function() X.Spark(tx + math.random(-60, 60), ty, 2, { 1, 0.84, 0.32 }, 170); X.got = 1 end })
+            end
+        end
+    end
+    function X.Arc(from, x1, x2, c)   -- éclair de 7 segments entre deux points à mi-hauteur
+        local n, px, py = 7, x1, 0
+        for i = 1, n do
+            local q = i / n
+            local nx, ny = x1 + (x2 - x1) * q, i == n and 0 or (math.random() - 0.5) * 44 * math.sin(q * math.pi) + (math.random() - 0.5) * 8
+            local t, dx, dy = X.arc[from + i], nx - px, ny - py
+            local len = math.sqrt(dx * dx + dy * dy) * 1.12
+            t:SetSize(len, len); t:SetPoint("CENTER", X.f, "CENTER", (px + nx) / 2, (py + ny) / 2)
+            t:SetRotation(math.atan2(dy, dx)); PaintTex(t, c[1], c[2], c[3], 0.65 + math.random() * 0.35); t:Show()
+            px, py = nx, ny
+        end
+    end
+    function X.Step(dt)
+        if not X.f then return end
+        local on = X.On()
+        -- morceaux, étincelles, ondes, pièces, lasers
+        for i = #X.p, 1, -1 do
+            local p = X.p[i]
+            local t = p.t
+            p.age = p.age + dt
+            if p.age >= 0 then
+                local k = p.age / p.d
+                if k >= 1 or not on then
+                    t:Hide(); X.free[#X.free + 1] = t; table.remove(X.p, i)
+                    if on and p.last then p.last() end
+                else
+                    if p.vx then
+                        p.vy = p.vy - (p.g or 560) * dt
+                        p.x, p.y = p.x + p.vx * dt, p.y + p.vy * dt
+                    end
+                    if p.k == "s" then
+                        p.vx = p.vx * (1 - 1.6 * dt)
+                        local z = math.max(14, math.min(60, math.sqrt(p.vx * p.vx + p.vy * p.vy) * 0.11))
+                        t:SetSize(z, z); t:SetRotation(math.atan2(p.vy, p.vx)); t:SetAlpha(1 - k)
+                    elseif p.k == "r" then
+                        local z = 2 * p.r * (1 - (1 - k) ^ 3)
+                        t:SetSize(z, z); t:SetAlpha((1 - k) ^ 1.3)
+                    elseif p.k == "f" then t:SetSize(p.r * 2, p.r * 2); t:SetAlpha(0.9 * (1 - k))
+                    elseif p.k == "b" then
+                        local a = p.a + math.sin(GetTime() * 1.3 + p.ph) * 0.6
+                        t:SetSize(p.r, p.r); t:SetRotation(a); t:SetAlpha(0.75 * math.min(1, k * 6, (1 - k) * 4))
+                        t:SetPoint("CENTER", X.f, "CENTER", p.x + math.cos(a) * p.r / 2, p.y + math.sin(a) * p.r / 2)
+                    elseif p.k == "c" then
+                        if p.to then
+                            local q = k * k * (3 - 2 * k)
+                            local u = 1 - q
+                            p.x = u * u * p.a[1] + 2 * q * u * p.b[1] + q * q * p.to[1]; p.y = u * u * p.a[2] + 2 * q * u * p.b[2] + q * q * p.to[2]
+                        end
+                        t:SetSize(math.max(2, p.w * math.abs(math.cos(p.age * p.sp + p.ph))), p.w); t:SetAlpha(math.min(1, (1 - k) * 6))
+                    elseif p.k == "i" then
+                        if p.to then
+                            local q, an, r = k * k, p.ph + k * 7, p.r * math.sin(k * math.pi)
+                            p.x = p.a[1] + (p.to[1] - p.a[1]) * q + math.cos(an) * r; p.y = p.a[2] + (p.to[2] - p.a[2]) * q + math.sin(an) * r
+                            t:SetSize(p.w * (1 - 0.6 * q), p.w * (1 - 0.6 * q)); t:SetAlpha(1)
+                        else t:SetSize(p.w, p.w); t:SetAlpha(1 - k * k) end
+                    elseif p.k == "z" then if p.f then local f = p.f; p.f = nil; f() end end
+                    if p.k ~= "b" and p.k ~= "z" then t:SetPoint("CENTER", X.f, "CENTER", p.x, p.y) end
+                    t:SetShown(p.k ~= "z")
+                end
+            end
+        end
+        -- fumée et lumières qui courent autour du cadre
+        local w, h = Hooks.Num(SL.wallF:GetWidth()) or 900, Hooks.Num(SL.wallF:GetHeight()) or 480
+        for _, m in ipairs(X.smoke) do
+            m.x = m.x + m.v * dt
+            if m.x > 1.25 then m.x = -0.25 end
+            m.t:SetShown(on); m.t:SetPoint("CENTER", SL.wallF, "TOPLEFT", m.x * w, -h * (m.y + 0.05 * math.sin(m.x * 9)))
+        end
+        local live = on and not X.flick and SL.state ~= "wait"
+        X.lz = X.lz + dt * (X.sus and 0.1 or SL.state ~= "idle" and 0.8 or X.big and 0.7 or 0.13)
+        for i, t in ipairs(X.com) do
+            t:SetShown(live)
+            if live then
+                local j = (i - 1) % 10
+                local x, y = X.Per(X.lz + (i > 10 and 0.5 or 0) - j * 0.007)
+                local c = (X.big and X.big.c) or SL.state == "show" and X.col or SV.on and SL.GOLD or i > 10 and SL.PINK or SL.CYAN
+                local z = j == 0 and 40 or 26 - j * 1.6
+                t:SetSize(z, z); PaintTex(t, c[1], c[2], c[3], 0.9 * (1 - j / 10)); t:SetPoint("CENTER", X.f, "CENTER", x, y)
+            end
+        end
+        -- secousse : le cadre seulement, jamais le bouton
+        if X.shake > 0.3 and on then
+            SL.cab:SetPoint("TOP", (math.random() - 0.5) * 2 * X.shake, -66 + (math.random() - 0.5) * 2 * X.shake)
+            X.shake, X.moved = X.shake * math.exp(-9 * dt), true
+        elseif X.moved then X.moved, X.shake = nil, 0; SL.cab:SetPoint("TOP", 0, -66) end
+        -- suspense : tout s'assombrit, l'éclair relie les deux premiers rouleaux
+        X.ca = X.ca + ((X.sus and on and 1 or 0) - X.ca) * math.min(1, dt * 7)
+        X.shade:SetAlpha(0.72 * X.ca)
+        if X.sus or X.dimmed then X.dimmed = X.ca > 0.02; SL.neon:SetAlpha(1 - 0.8 * X.ca) end
+        if X.link and on then
+            X.at = (X.at or 0) - dt
+            if X.at <= 0 then X.at = 0.05; X.Arc(0, -172, 0, X.col or SL.CYAN) end
+        end
+        -- grosse compo
+        local b = X.big
+        if b and on then
+            b.t = b.t + dt
+            local a = math.min(1, b.t * 8, (b.d - b.t) * 4)
+            if a <= 0 then X.big = nil; X.bigF:Hide()
+            else
+                local z = b.z * (b.t < 0.1 and 0.4 + b.t * 6 or 1 + 0.35 * math.exp(-(b.t - 0.1) * 8) * math.cos((b.t - 0.1) * 17))
+                local f, c, R = X.bigF, b.c, b.z * 2.5
+                f:SetPoint("CENTER", b.x, math.sin(b.t * 2.6) * 3); f:SetAlpha(a); f:Show()
+                f.icon:SetSize(z, z); f.edge:SetSize(z + 6, z + 6); PaintTex(f.edge, c[1], c[2], c[3], 1)
+                f.ray:SetSize(R, R); f.ray:SetRotation(b.t * 0.5); PaintTex(f.ray, c[1], c[2], c[3], 0.6)
+                f.halo:SetSize(z * 2.7, z * 2.7); PaintTex(f.halo, c[1], c[2], c[3], 0.75)
+            end
+        elseif X.bigF:IsShown() then X.bigF:Hide() end
+        -- enseigne
+        if X.flick then   -- 3 coupures au plus
+            X.flick = X.flick + dt
+            local u = X.flick
+            local lit = u > 0.10 and u < 0.20 or u > 0.42 and u < 0.50 or u > 1.0
+            SL.neon:SetAlpha(lit and 1 or 0.14); SL.neonG:SetAlpha(lit and 0.55 or 0.05)
+            if u > 1.05 or not on then X.flick = nil; SL.neon:SetAlpha(1); SL.neonG:SetAlpha(0.55) end
+        end
+        local g = X.sign
+        if g then
+            g.t = g.t + dt
+            local n = math.min(#g.l, math.floor(g.t / 0.07))
+            if n ~= g.n then
+                g.n = n
+                local o = {}
+                for i, ch in ipairs(g.l) do o[i] = (i <= n and "|cfffff0c0" or "|cff3b3318") .. ch .. "|r" end
+                SL.neon:SetText(table.concat(o, " ")); PaintTex(SL.neonG, g.c[1], g.c[2], g.c[3], 0.65)
+                X.Spark((n - (#g.l + 1) / 2) * 30, 151, 4, g.c, 190)
+            end
+            if g.t > #g.l * 0.07 + g.hold or not on then X.sign = nil; SL.bon = nil; SL.Frame() end
+        end
+        if X.got then X.got = X.got - dt * 2.5; if X.got <= 0 then X.got = nil end; PaintTex(SL.totG, 1, 0.80, 0.30, 0.25 + 0.6 * (X.got or 0)); if not X.got then SL.Total() end end
+    end
     SL.PINK, SL.CYAN, SL.GOLD = { 1, 0.31, 0.69 }, { 0.16, 0.84, 1 }, { 1, 0.80, 0.25 }
     -- Tube lumineux autour d'un cadre : un trait net et un halo fait de traits de plus en plus pâles
     function SL.Tube(f)
@@ -4340,7 +5508,19 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             if r.mark and c == r.target then
                 if r.mark == "dim" then al = 0.3 else z = 55 + 12 * math.abs(math.sin(math.min(SL.since or 9, 1.5) * 2 * math.pi)) end
             end
-            t:SetSize(z, z); t:SetAlpha(al)
+            t:SetSize(z, z)
+            -- lancé à fond : deux images fantômes de chaque côté donnent le flou de vitesse
+            local run = r.mode == "run" and DB.animations ~= false
+            if run and not r.gh then
+                r.gh = {}
+                for i = 1, 16 do r.gh[i] = r.f:CreateTexture(nil, "ARTWORK", nil, -1); r.gh[i]:SetSize(55, 55); r.gh[i]:SetTexCoord(0.08, 0.92, 0.08, 0.92) end
+            end
+            for i = 1, r.gh and 4 or 0 do
+                local g = r.gh[(c % 4) * 4 + i]
+                g:SetShown(run)
+                if run then g:SetTexture(SL.Icon(t.id)); g:SetPoint("CENTER", r.f, "CENTER", 0, (c - r.p) * SL.H + (i < 3 and i - 3 or i - 2) * 13); g:SetAlpha((i == 2 or i == 3) and 0.34 or 0.17) end
+            end
+            t:SetAlpha(run and 0.5 or al)
         end
     end
 
@@ -4377,7 +5557,8 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             PaintTex(SL.neonG, b[1], b[2], b[3], 0.55)
         end
         local fx = SL.state == "idle" and SL.fx or nil
-        local c = fx == "win" and TIERS.win[2] or (fx == "big" or fx == "jack") and TIERS.big[2] or fx == "lose" and { 0.36, 0.33, 0.32 } or SV.on and SL.GOLD or SL.CYAN
+        local c = fx == "win" and TIERS.win[2] or (fx == "big" or fx == "jack") and TIERS.big[2] or fx == "lose" and { 0.36, 0.33, 0.32 }
+            or DB.animations ~= false and (SL.state == "wait" and SL.PINK or SL.state == "show" and X.col) or SV.on and SL.GOLD or SL.CYAN
         SL.cab:SetBackdropBorderColor(c[1], c[2], c[3], 1); SL.cabT(c)
         SL.sideT((fx == "win" or fx == "big" or fx == "jack") and c or SL.PINK)
         for _, t in ipairs(SL.line) do t:SetColorTexture(c[1], c[2], c[3], fx and 1 or 0.45) end
@@ -4423,6 +5604,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         sp.mode, sp.mark, sp.target, sp.p = nil, nil, nil, math.floor(sp.p + 0.5)
         SL.DrawStrip(); SL.Light(0)
         SL.state = "idle"
+        X.Clear()
     end
     -- Valeur de l'objet : prix payé, sinon la meilleure vente possible (HV si l'objet se vend vraiment, ou marchand), nette elle aussi
     function SL.Base(e, paid)   -- paid : prix payé, ou false si l'objet n'a pas été acheté ; par défaut celui du tour en cours
@@ -4511,7 +5693,9 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         if SL.snd and StopSound then pcall(StopSound, SL.snd) end
         SL.snd = nil
         SL.Play("lever")
+        X.col = SL.PINK
         SL.Refresh()
+        X.Start(e)
     end
     -- Le jeu a donné le résultat (appelé par le bilan)
     function SL.Result(b, P)
@@ -4528,8 +5712,13 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         SL.out = { k = k, q = q, got = got, val = b.val, tier = tier, gain = b.val and b.val - base or nil,
             base = base, from = from }
         SL.state, SL.t1 = "show", GetTime()
-        -- même durée pour tous les lots, petits ou gros : 0,2 à 0,6 s
-        for i, r in ipairs(SL.reels) do r.final, r.far, r.time = k, 2, 0.2 + i * 0.1; SL.Aim(r) end
+        -- les rouleaux s'arrêtent l'un après l'autre ; seul un gros lot fait attendre le dernier (1,7 s en tout). Un clic sur le bouton passe l'animation
+        local big = tier == "big" or tier == "jack"
+        for i, r in ipairs(SL.reels) do
+            r.final, r.time = k, i == 1 and 0.3 or i == 2 and 0.6 or big and 1.7 or 0.95
+            r.far = math.max(2, math.floor(SL.V * r.time / 2 + 0.5)); SL.Aim(r)
+        end
+        X.Snap(); SL.Refresh()
         SL.sp.final, SL.sp.far, SL.sp.time = k, 2, 0.6; SL.Aim(SL.sp)
         SL.nextL = 0
         if DB.animations == false or not SL.f:IsVisible() then SL.Finish() end
@@ -4551,7 +5740,9 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         for _, r in ipairs(SL.reels) do r.p, r.mode, r.mark = r.target, nil, "hit" end
         SL.sp.p, SL.sp.mode, SL.sp.mark = SL.sp.target, nil, true
         SL.lit = true
+        for _, r in ipairs(SL.reels) do if o.tier == "lose" and DB.animations ~= false then r.mark = "dim" end end
         SL.Tiles(o.k, o.tier, o.q)
+        X.cxEnd = X.Cx()
         SL.state, SL.fx, SL.since, SL.out = "idle", o.tier, 0, nil
         local T, names = TIERS[o.tier], {}
         for _, g in ipairs(o.got) do names[#names + 1] = g[2] .. " × " .. ItemName(g[1]) end
@@ -4566,7 +5757,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         SL.won, SL.hold = o.k, 2.6   -- la ligne gagnante reste allumée un instant dans « Ce que tu peux gagner »
         SL.last = SL.e
         SL.snd = SL.Play(o.tier == "small" and "even" or o.tier)
-        if DB.animations ~= false and SL.f:IsVisible() then SL.Coins(T[4]) end
+        X.End(o, T[4])
         for _, r in ipairs(SL.reels) do SL.Draw(r) end
         SL.DrawStrip()
         SL.Refresh()
@@ -4726,6 +5917,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         SL.Cast()
         SL.Bulbs()
         SL.StepCoins(dt)
+        X.Step(dt)
         if SL.ray:IsShown() and SL.ray.SetRotation then SL.ang = (SL.ang or 0) + dt * 0.45; SL.ray:SetRotation(SL.ang) end
         local now = GetTime()
         if SL.state == "idle" then
@@ -4749,14 +5941,14 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
                 SL.Light(n == 1 and ((SL.cur or 0) == 1 and 0 or 1) or (SL.cur or 0) % n + 1)   -- une seule compo : la case clignote
                 Tock(0.05)
                 local t = SL.tl[SL.cur]
-                if show and (t and t.id == SL.out.k or now - SL.t1 > 0.25) then SL.Play("stop3"); SL.Finish() end
+                if show and (t and t.id == SL.out.k or now - SL.t1 > 0.25) then SL.Play("stop3"); X.Hit(0); SL.Finish() end
             end
             return
         end
         if SL.g == 2 then
             local sp, was = SL.sp, math.floor(SL.sp.p + 0.5)
             if sp.mode == "run" then sp.p = sp.p + 9 * dt
-            elseif sp.mode == "stop" and SL.Brake(sp, dt) then SL.DrawStrip(); SL.Play("stop3"); SL.Finish(); return end
+            elseif sp.mode == "stop" and SL.Brake(sp, dt) then SL.DrawStrip(); SL.Play("stop3"); X.Hit(0); SL.Finish(); return end
             if math.floor(sp.p + 0.5) ~= was then Tock(0.055); SL.Sync(sp.seq[math.floor(sp.p + 0.5)]) end
             SL.DrawStrip()
             return
@@ -4766,7 +5958,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             local was = math.floor(r.p + 0.5)
             if r.mode == "run" then r.p = r.p + SL.V * dt; moving = true
             elseif r.mode == "stop" then
-                if SL.Brake(r, dt) then SL.Play("stop" .. i) else moving = true end
+                if SL.Brake(r, dt) then SL.Play("stop" .. i); X.Hit(i) else moving = true end
             end
             if math.floor(r.p + 0.5) ~= was then Tock(0.055); if i == 1 then SL.Sync(r.seq[math.floor(r.p + 0.5)]) end end
             SL.Draw(r)
@@ -4791,6 +5983,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         local now = GetTime()
         local k = math.max(0, math.min(1, (now - t0) / (t1 - t0)))
         SL.k = k
+        X.Charge(k)
         b.fill:SetWidth(math.max(1, k * 552)); b.spark:SetPoint("CENTER", b, "LEFT", 4 + k * 552, 0)
         b.text:SetText(k < 1 and string.format("Désenchantement  %s s", (string.format("%.1f", t1 - now):gsub("%.", ","))) or "Résultat...")
     end
@@ -4933,7 +6126,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         SL.pkT = Label(pk, 11, { 1, 0.84, 0.54, 1 }, "CENTER"); SL.pkT:SetPoint("TOP", 0, -189)
     end
     function SL.Wall(f)   -- mur de briques sombre derrière les néons
-        local w = CreateFrame("Frame", nil, f); w:SetPoint("TOPLEFT", -11, 11); w:SetPoint("BOTTOMRIGHT", 11, -11); w:SetFrameLevel(f:GetFrameLevel())
+        local w = CreateFrame("Frame", nil, f); SL.wallF = w; w:SetPoint("TOPLEFT", -11, 11); w:SetPoint("BOTTOMRIGHT", 11, -11); w:SetFrameLevel(f:GetFrameLevel())
         if w.SetClipsChildren then w:SetClipsChildren(true) end
         local b = w:CreateTexture(nil, "BACKGROUND"); b:SetAllPoints(); b:SetColorTexture(0.095, 0.075, 0.14, 1)
         for i = 0, 44 do
@@ -5114,6 +6307,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         SL.go = go
         SL.BuildGames(f, bf)
         SL.BuildSide(f)
+        X.Build()
         -- volume : curseur à 6 positions, comme celui de l'échelle
         local sd = CreateFrame("Frame", nil, dv); sd:SetSize(190, 20); sd:SetPoint("TOPRIGHT", 0, -32); sd:Hide(); SL.sound = sd
         local val = Label(sd, 11, C.text, "RIGHT"); val:SetPoint("RIGHT"); val:SetWidth(38)
@@ -5144,9 +6338,522 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         f:SetScript("OnUpdate", function(_, dt) SL.Tick(dt) end)
         f:SetScript("OnHide", function()   -- on quitte l'onglet pendant un tour : le résultat est compté sans attendre
             if SL.state == "show" then SL.Finish() end
+            X.Clear()
             if SL.snd and StopSound then pcall(StopSound, SL.snd); SL.snd = nil end
         end)
         OnAccent(function() SL.Frame() end)
+    end
+
+    -----------------------------------------------------------------
+    -- Animations des listes : tri, achat, bonne affaire, scan, bilan. Aucune ne retarde un clic ni la touche d'achat
+    -----------------------------------------------------------------
+    function AS.PutRow(r, dy)
+        local y = -((r.pos or 1) - 1) * ROWH + dy
+        r:SetPoint("TOPLEFT", dv.content, "TOPLEFT", 0, y); r:SetPoint("TOPRIGHT", dv.content, "TOPRIGHT", 0, y)
+    end
+    -- Même ligne avant et après : l'annonce d'un groupe change après un achat, pas son objet ni son prix
+    function AS.RowKey(e) return e.log or e.auc and e.s.kid .. ":" .. e.ah .. ":" .. e.lvl .. ":" .. e.name or (e.bag or "") .. ":" .. (e.slot or "") .. ":" .. e.id end
+    function AS.Flip(dur)   -- retient la place des lignes ; la prochaine peinture les fait glisser
+        if DB.animations == false then return end
+        Hooks.AnimEnd("row")
+        local m = { dur = dur }
+        for i, e in ipairs(dv.list or {}) do m[AS.RowKey(e)] = i end
+        AS.flip = m
+    end
+    -- Texte de la ligne d'infos : \1 = objets lus, \2 = gain de la session, tous deux défilent
+    function AS.InfoSet()
+        local t = dv.infoT
+        if not t then return end
+        t = t:gsub("\1", function() return tostring(math.floor(AS.totV or AS.total or 0)) end):gsub("\2", function() return Money(math.floor(AS.gainV or 0)) end)
+        dv.info:SetText(t)
+    end
+    function AS.Count(name, to, dur)   -- fait défiler AS[name] jusqu'à to
+        local from = AS[name] or 0
+        if from == to then return end
+        if to < from then AS[name] = to; return end
+        if AS[name .. "To"] == to and Hooks.AnimOn(name) then return end
+        AS[name .. "To"] = to
+        Hooks.Anim(name, dur, function(q) AS[name] = from + (to - from) * q; if dv.view == "buy" then AS.InfoSet() end end)
+    end
+    -- Achat confirmé : la ligne part à droite en vert, le gain s'envole vers le total
+    function AS.BuyFx(e, late)   -- late : achat raté, la ligne tremble en rouge puis s'efface
+        if DB.animations == false then return end
+        Hooks.AnimEnd("buy")
+        local N = Hooks.Num
+        if AS.mini then
+            local f = AS.mf
+            local c = f.card
+            if not c.flash then c.flash = c:CreateTexture(nil, "BACKGROUND", nil, 4); c.flash:SetTexture(FLAT); c.flash:SetPoint("TOPLEFT", 2, -2); c.flash:SetPoint("BOTTOMRIGHT", -2, 2) end
+            if not f.fl then f.flF = CreateFrame("Frame", nil, f); f.flF:SetAllPoints(); f.flF:SetFrameLevel(f:GetFrameLevel() + 20); f.fl = Label(f.flF, 16, { 0.29, 0.87, 0.5, 1 }, "RIGHT") end
+            f.fl:SetText(late or "+" .. Money(e.gain)); f.fl:Show()
+            f.fl:SetTextColor(late and 1 or 0.29, late and 0.5 or 0.87, late and 0.47 or 0.5)
+            Hooks.Anim("buyflash", 0.5, function(_, k) if late then PaintTex(c.flash, 0.55, 0.16, 0.16, 0.8 * (1 - k)) else PaintTex(c.flash, 0.16, 0.50, 0.30, 0.8 * (1 - k)) end end)
+            Hooks.Anim("buyfloat", 0.7, function(q, k) f.fl:ClearAllPoints(); f.fl:SetPoint("TOPRIGHT", -22, -88 + 46 * q); f.fl:SetAlpha(1 - k * k) end, function() f.fl:Hide() end)
+            Hooks.Anim("buyrows", 0.36, function(q) for i, r in ipairs(f.rows) do r:ClearAllPoints(); r:SetPoint("TOPLEFT", 11, -(213 + (i - 1) * 28) - 28 * (1 - q)) end end)
+            return
+        end
+        if not frame:IsShown() or dv.view ~= "buy" then return end
+        local row
+        for _, r in ipairs(drows) do if r:IsShown() and r.entry and r.entry.auc and AS.RowKey(r.entry) == AS.RowKey(e) then row = r end end
+        AS.Flip(0.4)
+        if not row then return end
+        local g = AS.ghost
+        if not g then
+            g = CreateFrame("Frame", nil, dv.content); AS.ghost = g
+            g:SetHeight(ROWH); g:SetFrameLevel(dv.content:GetFrameLevel() + 12)
+            g.bg = g:CreateTexture(nil, "BACKGROUND"); g.bg:SetAllPoints()
+            g.icon = g:CreateTexture(nil, "ARTWORK"); g.icon:SetSize(21, 21); g.icon:SetPoint("LEFT", 13, 0); g.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+            g.name = Label(g, 13, C.text, "LEFT"); g.name:SetPoint("LEFT", 47, 0)
+            g.ok = Label(g, 13, { 0.29, 0.87, 0.5, 1 }, "CENTER"); g.ok:SetPoint("RIGHT", -30, 0); g.ok:SetWidth(114); g.ok:SetText("Acheté")
+            AS.fxF = CreateFrame("Frame", nil, dv); AS.fxF:SetAllPoints(); AS.fxF:SetFrameLevel(dv:GetFrameLevel() + 30)
+            AS.fl = Label(AS.fxF, 15, { 0.29, 0.87, 0.5, 1 }, "CENTER")
+        end
+        g.icon:SetPoint("LEFT", 13 + (row.shift or 0), 0); g.name:SetPoint("LEFT", 47 + (row.shift or 0), 0)
+        Hooks.RankTag(g, Hooks.Rank(e.rate), 16, 21)
+        g.icon:SetTexture(e.icon); g.name:SetText("|c" .. QHex(e.q) .. e.name .. "|r")
+        local y, w, last = -((row.pos or 1) - 1) * ROWH, N(dv.content:GetWidth()) or 800, (e.count or 1) < 2
+        g:Show()
+        g.bg:SetColorTexture(late and 0.33 or 0.11, late and 0.12 or 0.33, late and 0.12 or 0.20, 1)
+        g.ok:SetText(late or "Acheté"); g.ok:SetTextColor(late and 1 or 0.29, late and 0.5 or 0.87, late and 0.47 or 0.5)
+        if late then
+            Hooks.Anim("buyghost", 0.9, function(_, k)
+                local x = k < 0.4 and math.sin(k * 47) * 7 * (1 - k / 0.4) or 0
+                g:SetPoint("TOPLEFT", dv.content, "TOPLEFT", x, y); g:SetPoint("TOPRIGHT", dv.content, "TOPRIGHT", x, y)
+                g:SetAlpha(k < 0.7 and 1 or (1 - k) / 0.3)
+            end, function() g:Hide() end)
+            return
+        end
+        Hooks.Anim("buyghost", last and 0.42 or 0.5, function(_, k)
+            local x = last and w * k * k or 0
+            g:SetPoint("TOPLEFT", dv.content, "TOPLEFT", x, y); g:SetPoint("TOPRIGHT", dv.content, "TOPRIGHT", x, y)
+            g:SetAlpha(1 - k * k)
+        end, function() g:Hide() end)
+        local rr, rt, dl, dt, il = N(row:GetRight()), N(row:GetTop()), N(dv:GetLeft()), N(dv:GetTop()), N(dv.info:GetLeft())
+        if not (rr and rt and dl and dt and il) then return end
+        local sx, sy, tx = rr - dl - 190, rt - dt - ROWH / 2, math.min(rr - dl - 230, il - dl + 0.6 * (N(dv.info:GetStringWidth()) or 200))
+        AS.fl:SetText("+" .. Money(e.gain)); AS.fl:Show()
+        Hooks.Anim("buyfloat", 0.7, function(q, k)
+            AS.fl:ClearAllPoints(); AS.fl:SetPoint("CENTER", dv, "TOPLEFT", sx + (tx - sx) * q, sy + (-42 - sy) * q); AS.fl:SetAlpha(1 - 0.9 * k * k)
+        end, function() AS.fl:Hide() end)
+    end
+    -- Budget de la session : jauge en bas à gauche, qui se vide à chaque achat
+    function AS.Gauge()
+        local S, g = dv.view == "buy" and state.deSess, dv.gauge
+        if not S then if g then g:Hide() end return end
+        if not g then
+            g = CreateFrame("Frame", nil, dv); dv.gauge = g
+            g:SetSize(330, 16); g:SetPoint("BOTTOMLEFT", 2, 0)
+            local l = Label(g, 10, C.muted, "LEFT"); l:SetPoint("LEFT", 0, 0); l:SetText("Reste à dépenser")
+            g.tr = g:CreateTexture(nil, "BACKGROUND"); g.tr:SetColorTexture(1, 1, 1, 0.08); g.tr:SetSize(130, 9); g.tr:SetPoint("LEFT", 96, 0)
+            g.w = g:CreateTexture(nil, "ARTWORK"); g.w:SetColorTexture(1, 1, 1, 0.6); g.w:SetHeight(9); g.w:SetPoint("LEFT", g.tr, "LEFT")
+            g.f = g:CreateTexture(nil, "ARTWORK", nil, 1); g.f:SetTexture(FLAT); g.f:SetHeight(9); g.f:SetPoint("LEFT", g.tr, "LEFT")
+            g.v = Label(g, 11, C.text, "LEFT"); g.v:SetPoint("LEFT", g.tr, "RIGHT", 8, 0)
+            g.k = 1
+        end
+        g:Show()
+        local left = math.max(0, S.budget - S.spent)
+        local k = left / math.max(1, S.budget)
+        g.f:SetWidth(math.max(1, 130 * k)); g.v:SetText(Money(left))
+        if k < 0.15 then PaintTex(g.f, 0.97, 0.44, 0.44, 1) else PaintTex(g.f, C.accent[1], C.accent[2], C.accent[3], 1) end
+        if k == g.k then return end
+        local from, v0 = g.k, g.v0 or left
+        g.k, g.v0 = k, left
+        if k > from then g.w:SetWidth(1); return end
+        Hooks.Anim("gauge", 0.6, function(q) g.w:SetWidth(math.max(1, 130 * (from + (k - from) * q))); g.v:SetText(Money(math.floor(v0 + (left - v0) * q + 0.5))) end, function() g.w:SetWidth(1) end)
+    end
+    -- Scan auto : le bouton « Rescanner » se remplit jusqu'au prochain scan
+    function AS.WaitFill()
+        local b = dv.scan
+        local f = b.wait
+        if not f then
+            f = b:CreateTexture(nil, "ARTWORK", nil, -2); b.wait = f
+            f:SetTexture(FLAT); f:SetPoint("TOPLEFT", 3, -3); f:SetPoint("BOTTOMLEFT", 3, 3); f:Hide()
+        end
+        local now = GetTime()
+        if AS.autoAt ~= AS.wAt then AS.wAt = AS.autoAt; AS.wLen = math.max(0.1, (AS.autoAt or now) - now) end
+        local on = DB.animations ~= false and dv.view == "buy" and #AS.rows == 0 and next(AS.have) and not Scanning() and AS.state ~= "prep" and not AS.AutoWhy()
+        f:SetShown(on and true or false)
+        if not on then return end
+        f:SetWidth(math.max(1, 184 * math.max(0, math.min(1, 1 - ((AS.autoAt or now) - now) / AS.wLen))))
+        PaintTex(f, C.accent[1], C.accent[2], C.accent[3], 0.45)
+    end
+    -- Le scan auto a trouvé : reflet sur les lignes, contour sur la première
+    function AS.Deal()
+        if DB.animations == false then return end
+        if AS.mini then
+            local c = AS.mf.card
+            AS.MiniShine(0.95); Hooks.Pulse(c, "dealmini")
+            return
+        end
+        local w = Hooks.Num(dv.content:GetWidth()) or 800
+        for k, r in ipairs(drows) do
+            if r:IsShown() and r.pos and r.pos <= 8 then
+                Hooks.Shine(r, "deal" .. k, w, ROWH, 0.1 + r.pos * 0.1, 0.9)
+                if r.pos == 1 then Hooks.Pulse(r, "dealedge", 0.1) end
+            end
+        end
+    end
+    function AS.MiniShine(dur)
+        local c = AS.mf.card
+        if not c.clip then
+            c.clip = CreateFrame("Frame", nil, c); c.clip:SetPoint("TOPLEFT", 2, -2); c.clip:SetPoint("BOTTOMRIGHT", -2, 2)
+            if c.clip.SetClipsChildren then c.clip:SetClipsChildren(true) end
+            c.in1 = CreateFrame("Frame", nil, c.clip); c.in1:SetAllPoints()
+        end
+        Hooks.Shine(c.in1, "minishine", 338, 58, 0, dur, 0.18)
+    end
+    -- Pendant la lecture de l'HV : lignes vides balayées par une lumière
+    function AS.Skel(on)
+        local f = dv.skel
+        if not on then if f then f:Hide() end return end
+        if not f then
+            f = CreateFrame("Frame", nil, dv); dv.skel = f
+            f:SetPoint("TOPLEFT", dv.sf, "TOPLEFT"); f:SetPoint("BOTTOMRIGHT", dv.sf, "BOTTOMRIGHT"); f:SetFrameLevel(dv.sf:GetFrameLevel() + 4)
+            if f.SetClipsChildren then f:SetClipsChildren(true) end
+            local h = CreateFrame("Frame", nil, f); h:SetAllPoints()
+            for i = 1, 24 do
+                local y = -(i - 1) * ROWH
+                local function B(x, w, bh, right)
+                    local t = h:CreateTexture(nil, "ARTWORK"); t:SetColorTexture(1, 1, 1, 0.085); t:SetSize(w, bh)
+                    t:SetPoint(right and "RIGHT" or "LEFT", h, right and "TOPRIGHT" or "TOPLEFT", x, y - ROWH / 2)
+                end
+                if i % 2 == 0 then local z = h:CreateTexture(nil, "BACKGROUND"); z:SetColorTexture(1, 1, 1, 0.03); z:SetPoint("TOPLEFT", 0, y); z:SetPoint("TOPRIGHT", 0, y); z:SetHeight(ROWH) end
+                B(13, 21, 21); B(47, 120 + (i * 53) % 90, 9)
+                B(-30, 114, 18, true); B(-165, 50, 9, true); B(-360, 42, 9, true)
+            end
+            local sw = CreateFrame("Frame", nil, f); sw:SetAllPoints(); sw:SetFrameLevel(h:GetFrameLevel() + 1)
+            local t = sw:CreateTexture(nil, "OVERLAY"); t:SetTexture(MEDIA .. "sl_halo.tga"); t:SetTexCoord(0, 1, 0.49, 0.51); PaintTex(t, 1, 1, 1, 0.13); t:SetWidth(300)
+            f.t = 0
+            f:SetScript("OnUpdate", function(self, dt)
+                self.t = (self.t + (dt or 0) / 1.5) % 1
+                local k = self.t * self.t * (3 - 2 * self.t)
+                local x = -300 + ((Hooks.Num(self:GetWidth()) or 800) + 300) * k
+                t:ClearAllPoints(); t:SetPoint("TOPLEFT", x, 0); t:SetPoint("BOTTOMLEFT", x, 0)
+            end)
+        end
+        f:Show()
+    end
+    function AS.LogLayout(on, log)
+        local off = log and 26 or 0
+        BL.tabF:SetShown(log and true or false)
+        if not log then BL.gv:Hide() end
+        if dv.off == off then return end
+        dv.off = off
+        BL.tabF:SetPoint("TOPLEFT", 0, -61)
+        BL.gv:SetPoint("TOPLEFT", 0, -65 - off)
+        dv.headF:SetPoint("TOPLEFT", 0, -70 - off); dv.headF:SetPoint("TOPRIGHT", -18, -70 - off)
+        dv.sf:SetPoint("TOPLEFT", 0, -96 - off); dv.bar:SetPoint("TOPRIGHT", 0, -96 - off)
+        if dv.panelT then dv.panelT:SetPoint("TOPLEFT", 0, -65 - off) end
+    end
+
+    -----------------------------------------------------------------
+    -- Bilan : autres façons de voir le bénéfice (par jour, par compo, par objet, prévu ou reçu, ventes)
+    -----------------------------------------------------------------
+    BL.MODES = { { "det", "Détail", 62 }, { "jour", "Par jour", 72 }, { "compo", "Par compo", 84 }, { "objet", "Par objet", 80 }, { "chance", "Prévu ou reçu", 108 } }
+    BL.k, BL.bars, BL.rows, BL.fills, BL.top = 1, {}, {}, {}, 0
+    function BL.Go()   -- les barres poussent à l'ouverture d'une vue ou au changement de période
+        BL.top = 0
+        if dv.view == "log" then Hooks.Anim("gv", 0.5, function(q) BL.k = q; BL.Scale() end) end
+    end
+    function BL.Scale()
+        for _, f in ipairs(BL.fills) do
+            if f.full then if f.up then f:SetHeight(math.max(1, f.full * BL.k)) else f:SetWidth(math.max(1, f.full * BL.k)) end end
+        end
+    end
+    BL.mode0 = "objet"
+    function BL.Sg(v) return (v > 0 and "|cff4ade80+|r" or "") .. Profit(v) end
+    function BL.Agg(list, mode)   -- dez achetés regroupés par compo ou par objet, les plus rentables en haut
+        local by, out = {}, {}
+        for _, e in ipairs(list) do
+            if e.gain then
+                local id, name, q, icon = e.id, e.name, e.q, e.icon
+                if mode == "compo" then
+                    local best = -1
+                    for _, g in ipairs(e.log.got or {}) do   -- plusieurs compos : compté sur la principale
+                        local m = BL.P[g[1]]
+                        local v = m and m.market * g[2] or 0
+                        if v > best then best, id = v, g[1] end
+                    end
+                    name, q = ItemName(id), 1
+                    icon = select(5, C_Item.GetItemInfoInstant(id))
+                end
+                local key = mode == "compo" and id or name
+                local o = by[key]
+                if not o then o = { name = name, q = q, icon = icon, n = 0, gain = 0, win = 0, p = 0, v = 0 }; by[key] = o; out[#out + 1] = o end
+                o.p, o.v = o.p + e.paid, o.v + e.val
+                o.n, o.gain, o.win = o.n + 1, o.gain + e.gain, o.win + (e.gain > 0 and 1 or 0)
+            end
+        end
+        table.sort(out, function(a, b) if a.gain ~= b.gain then return a.gain > b.gain end return a.name < b.name end)
+        return out
+    end
+    function BL.Day0(t) local d = date("*t", t); return time({ year = d.year, month = d.month, day = d.day, hour = 12 }) end
+    function BL.Days(list)   -- { { label, gain, n } } : par heure sur un jour, sinon par jour, ou par paquet de jours si c'est long
+        local out, now = {}, BL.Day0(time())
+        if dv.per == 1 or dv.per == "h" then
+            local lo, hi
+            for _, e in ipairs(list) do if e.gain then local h = tonumber(date("%H", e.t)); lo, hi = math.min(lo or h, h), math.max(hi or h, h) end end
+            for h = lo or 0, hi or -1 do out[#out + 1] = { h .. " h", 0, 0 } end
+            for _, e in ipairs(list) do if e.gain then local o = out[tonumber(date("%H", e.t)) - lo + 1]; o[2], o[3] = o[2] + e.gain, o[3] + 1 end end
+            return out
+        end
+        local far = (dv.per or 7) - 1
+        if not dv.per then for _, e in ipairs(list) do if e.gain then far = math.max(far, math.floor((now - BL.Day0(e.t)) / 86400 + 0.5)) end end end
+        local step = math.ceil((far + 1) / 31)
+        local n = math.ceil((far + 1) / step)
+        for i = 1, n do
+            local a, b = now - ((n - i + 1) * step - 1) * 86400, now - (n - i) * step * 86400
+            out[i] = { step == 1 and date("%d/%m", b) or date("%d/%m", a) .. " au " .. date("%d/%m", b), 0, 0 }
+        end
+        for _, e in ipairs(list) do
+            if e.gain then
+                local o = out[n - math.floor(math.floor((now - BL.Day0(e.t)) / 86400 + 0.5) / step)]
+                if o then o[2], o[3] = o[2] + e.gain, o[3] + 1 end
+            end
+        end
+        return out
+    end
+    function BL.Cap(o) BL.cap:SetText("|cffffffff" .. o[1] .. "|r   " .. (o[3] > 0 and BL.Sg(o[2]) .. "   |cff8b919cen " .. o[3] .. " dez|r" or "|cff8b919caucun dez|r")) end
+    function BL.Bar(i)
+        local b = BL.bars[i]
+        if b then return b end
+        b = CreateFrame("Button", nil, BL.gv); BL.bars[i] = b
+        b.hl = b:CreateTexture(nil, "BACKGROUND"); b.hl:SetAllPoints(); b.hl:SetColorTexture(1, 1, 1, 0.05); b.hl:Hide()
+        b.f = b:CreateTexture(nil, "ARTWORK"); b.f:SetTexture(FLAT); b.f.up = true
+        BL.fills[#BL.fills + 1] = b.f
+        b:SetScript("OnEnter", function(self) self.hl:Show(); BL.Cap(self.o) end)
+        b:SetScript("OnLeave", function(self) self.hl:Hide(); if BL.best then BL.Cap(BL.best) end end)
+        return b
+    end
+    function BL.Row(i)
+        local r = BL.rows[i]
+        if r then return r end
+        r = CreateFrame("Frame", nil, BL.gv); BL.rows[i] = r
+        r:SetHeight(34)
+        r.bg = r:CreateTexture(nil, "BACKGROUND"); r.bg:SetAllPoints()
+        r.icon = r:CreateTexture(nil, "ARTWORK"); r.icon:SetSize(21, 21); r.icon:SetPoint("LEFT", 13, 0); r.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        r.name = Label(r, 13, C.text, "LEFT"); r.name:SetPoint("LEFT", 47, 0); r.name:SetWidth(520); r.name:SetWordWrap(false)
+        r.tr = r:CreateTexture(nil, "ARTWORK"); r.tr:SetColorTexture(1, 1, 1, 0.07); r.tr:SetPoint("LEFT", 580, 0); r.tr:SetHeight(9)
+        r.f = r:CreateTexture(nil, "ARTWORK", nil, 1); r.f:SetTexture(FLAT); r.f:SetPoint("LEFT", r.tr, "LEFT"); r.f:SetHeight(9)
+        BL.fills[#BL.fills + 1] = r.f
+        r.val = Label(r, 13, C.text, "RIGHT"); r.val:SetPoint("RIGHT", -18, 0)
+        return r
+    end
+    function BL.Rows(list, y, draw)   -- remplit les lignes à partir de BL.top ; la molette fait défiler
+        local fit = math.max(1, math.floor(((Hooks.Num(BL.gv:GetHeight()) or 300) - y - 6) / 34))
+        BL.maxTop = math.max(0, #list - fit)
+        BL.top = math.max(0, math.min(BL.maxTop, BL.top))
+        local w = math.max(40, (Hooks.Num(BL.gv:GetWidth()) or 890) - 580 - 130)
+        for i = 1, math.max(fit, #BL.rows) do
+            local o = i <= fit and list[BL.top + i]
+            if o then
+                local r = BL.Row(i)
+                r:ClearAllPoints(); r:SetPoint("TOPLEFT", 0, -y - (i - 1) * 34); r:SetPoint("TOPRIGHT", 0, -y - (i - 1) * 34)
+                r.bg:SetColorTexture(1, 1, 1, (BL.top + i) % 2 == 0 and 0.03 or 0)
+                r.tr:SetWidth(w)
+                r.icon:SetTexture(o.icon)
+                draw(r, o, w)
+                r:Show()
+            elseif BL.rows[i] then BL.rows[i]:Hide() end
+        end
+    end
+    function BL.Paint(list)
+        local gv, m = BL.gv, dv.mode or BL.mode0
+        for _, b in ipairs(BL.tabs) do b:SetActive(b.mode == m) end
+        gv:SetShown(m ~= "det")
+        if m == "det" then return end
+        for _, w in ipairs({ dv.sf, dv.headF, dv.lines, dv.bar, dv.empty }) do w:Hide() end
+        for _, b in ipairs(BL.bars) do b:Hide() end
+        for _, w in ipairs(BL.parts) do w:Hide() end
+        BL.best, BL.maxTop = nil, 0
+        local W, H = Hooks.Num(gv:GetWidth()) or 890, Hooks.Num(gv:GetHeight()) or 300
+        local none = BL.T.n == 0
+        BL.none:SetShown(none)
+        BL.cap:SetText("")
+        if none then BL.none:SetText("Aucun dez acheté avec ces choix."); BL.Rows({}, 0); return end
+        if m == "jour" then
+            BL.Rows({}, 0)
+            local d = BL.Days(list)
+            local hi, lo = 1, 0
+            for _, o in ipairs(d) do hi, lo = math.max(hi, o[2]), math.min(lo, o[2]); if o[3] > 0 and (not BL.best or o[2] > BL.best[2]) then BL.best = o end end
+            local A, w = math.max(40, H - 84), (W - 36) / math.max(1, #d)
+            local z = 32 + A * -lo / (hi - lo)   -- hauteur du zéro
+            for i, o in ipairs(d) do
+                local b = BL.Bar(i)
+                b.o = o
+                b:ClearAllPoints(); b:SetPoint("BOTTOMLEFT", 18 + (i - 1) * w, 28); b:SetSize(w, H - 72)
+                b.f:ClearAllPoints()
+                if o[2] >= 0 then b.f:SetPoint("BOTTOMLEFT", gv, "BOTTOMLEFT", 18 + (i - 0.5) * w - math.min(w * 0.36, 40), z) else b.f:SetPoint("TOPLEFT", gv, "BOTTOMLEFT", 18 + (i - 0.5) * w - math.min(w * 0.36, 40), z) end
+                b.f:SetWidth(math.min(w * 0.72, 80))
+                b.f.full = A * math.abs(o[2]) / (hi - lo)
+                if o[2] >= 0 then PaintTex(b.f, 0.29, 0.87, 0.50, 1) else PaintTex(b.f, 0.97, 0.44, 0.44, 1) end
+                b.f:SetShown(o[3] > 0)
+                b:Show()
+            end
+            BL.zero:ClearAllPoints(); BL.zero:SetPoint("BOTTOMLEFT", 18, z); BL.zero:SetPoint("BOTTOMRIGHT", -18, z); BL.zero:Show()
+            BL.xl:SetText(d[1] and d[1][1] or ""); BL.xr:SetText(#d > 1 and d[#d][1] or ""); BL.xl:Show(); BL.xr:Show()
+            if BL.best then BL.Cap(BL.best) end
+            BL.help:SetText("Meilleur moment affiché. Passe la souris sur une barre pour voir les autres."); BL.help:Show()
+        elseif m == "compo" or m == "objet" then
+            local l, top = BL.Agg(list, m), 1
+            for _, o in ipairs(l) do top = math.max(top, math.abs(o.gain)) end
+            BL.Rows(l, 8, function(r, o, w)
+                r.name:SetText("|c" .. (m == "objet" and QHex(o.q) or "ffffffff") .. o.name .. "|r  |cff8b919c" .. string.format("%d dez, %d %% gagnants", o.n, o.win / o.n * 100 + 0.5) .. (m == "objet" and ", payé|r " .. Money(math.floor(o.p / o.n + 0.5)) .. " |cff8b919creçu|r " .. Money(math.floor(o.v / o.n + 0.5)) or "|r"))
+                r.f.full = w * math.abs(o.gain) / top
+                if o.gain >= 0 then PaintTex(r.f, 0.29, 0.87, 0.50, 1) else PaintTex(r.f, 0.97, 0.44, 0.44, 1) end
+                r.val:SetText(BL.Sg(o.gain))
+            end)
+        elseif m == "chance" then
+            BL.Rows({}, 0)
+            local e, g, n = 0, 0, 0
+            for _, o in ipairs(list) do if o.gain and o.log.de then e, g, n = e + o.log.de, g + o.val, n + 1 end end
+            if n == 0 then BL.none:SetText("Pas encore de dez avec une valeur prévue sur cette période."); BL.none:Show(); return end
+            local d, top = g - e, math.max(e, g, 1)
+            BL.cap:SetText((math.abs(d) < e * 0.02 and "|cffffffffPile dans la moyenne|r   " or d > 0 and "|cffffffffTu as eu de la chance|r   " or "|cffffffffPas de chance sur cette période|r   ") .. BL.Sg(d))
+            for i, v in ipairs({ e, g }) do
+                local c = BL.duo[i]
+                c.val:SetText(Money(v)); c.tr:SetWidth(W - 36); c.f.full = (W - 36) * v / top
+                for _, x in ipairs({ c.lab, c.val, c.tr, c.f }) do x:Show() end
+            end
+            BL.help:SetText(string.format("Sur %d dez. « Prévu » est la moyenne calculée au moment de l'achat. Plus tu en fais, plus les deux se rapprochent.", n)); BL.help:Show()
+        end
+        BL.Scale()
+    end
+    function BL.Build()
+        local tf = CreateFrame("Frame", nil, dv); BL.tabF = tf; tf:SetSize(600, 20); tf:SetPoint("TOPLEFT", 0, -61); tf:Hide()
+        BL.tabs = {}
+        for i, c in ipairs(BL.MODES) do
+            local b = FlatButton(tf, c[3], 20, c[2])
+            if i == 1 then b:SetPoint("TOPLEFT", 0, 0) else b:SetPoint("LEFT", BL.tabs[i - 1], "RIGHT", 5, 0) end
+            b.mode = c[1]
+            b:SetScript("OnClick", function() dv.mode = c[1]; dv.sf:SetVerticalScroll(0); BL.Go(); RefreshDez() end)
+            BL.tabs[i] = b
+        end
+        local gv = CreateFrame("Frame", nil, dv); BL.gv = gv
+        gv:SetPoint("TOPLEFT", 0, -65); gv:SetPoint("BOTTOMRIGHT", -13, 25); gv:Hide()
+        gv:EnableMouseWheel(true)
+        gv:SetScript("OnMouseWheel", function(_, d)
+            local t = math.max(0, math.min(BL.maxTop or 0, BL.top - d))
+            if t ~= BL.top then BL.top = t; BL.Paint(dv.list or {}) end
+        end)
+        gv:SetScript("OnSizeChanged", function() if gv:IsShown() and dv.view == "log" then BL.Paint(dv.list or {}) end end)
+        BL.cap = Label(gv, 14, C.text, "LEFT"); BL.cap:SetPoint("TOPLEFT", 18, -12)
+        BL.none = Label(gv, 12, C.muted, "CENTER"); BL.none:SetPoint("CENTER", 0, -20)
+        BL.help = Label(gv, 10, C.muted, "RIGHT"); BL.help:SetPoint("TOPRIGHT", -18, -14)
+        BL.zero = gv:CreateTexture(nil, "ARTWORK", nil, 2); BL.zero:SetColorTexture(1, 1, 1, 0.28); BL.zero:SetHeight(1); NoSnap(BL.zero)
+        BL.xl = Label(gv, 10, C.muted, "LEFT"); BL.xl:SetPoint("BOTTOMLEFT", 18, 10)
+        BL.xr = Label(gv, 10, C.muted, "RIGHT"); BL.xr:SetPoint("BOTTOMRIGHT", -18, 10)
+        BL.parts = { BL.help, BL.zero, BL.xl, BL.xr }
+        local function Part(x) BL.parts[#BL.parts + 1] = x; return x end
+        BL.duo = {}
+        for i, t in ipairs({ "Prévu en moyenne", "Vraiment reçu" }) do
+            local y, c = -58 - (i - 1) * 64, {}
+            c.lab = Part(Label(gv, 12, C.muted, "LEFT")); c.lab:SetPoint("TOPLEFT", 18, y); c.lab:SetText(t)
+            c.val = Part(Label(gv, 14, C.text, "RIGHT")); c.val:SetPoint("TOPRIGHT", -18, y)
+            c.tr = Part(gv:CreateTexture(nil, "ARTWORK")); c.tr:SetColorTexture(1, 1, 1, 0.07); c.tr:SetPoint("TOPLEFT", 18, y - 20); c.tr:SetHeight(16)
+            c.f = Part(gv:CreateTexture(nil, "ARTWORK", nil, 1)); c.f:SetTexture(FLAT); c.f:SetPoint("TOPLEFT", 18, y - 20); c.f:SetHeight(16)
+            BL.fills[#BL.fills + 1] = c.f
+            BL.duo[i] = c
+        end
+        local function P()
+            local A = C.accent
+            PaintTex(BL.duo[1].f, 0.545, 0.57, 0.61, 1); PaintTex(BL.duo[2].f, A[1], A[2], A[3], 1)
+        end
+        P(); OnAccent(P)
+    end
+    -- Courrier de l'HV : l'or d'une vente, sans le dépôt rendu, enregistré quand on le récupère
+    function BL.NameID(name)
+        for _, id in ipairs(MATS) do if C_Item.GetItemInfo(id) == name then return id end end
+        for id, p in pairs(type(DB.journal) == "table" and DB.journal.prod or {}) do if p.name == name or C_Item.GetItemInfo(id) == name then return id end end
+    end
+    function BL.Sale(i)
+        if not (DB and GetInboxInvoiceInfo and GetInboxHeaderInfo) or type(i) ~= "number" then return end
+        local ok, kind, item, _, bid, _, dep, cut, _, _, _, count = pcall(GetInboxInvoiceInfo, i)
+        if not ok or kind ~= "seller" or type(item) ~= "string" then return end
+        local _, _, _, subject, money, _, days = GetInboxHeaderInfo(i)
+        money = tonumber(money) or 0
+        local key = table.concat({ tostring(subject), money, tostring(days), tostring(GetInboxNumItems and GetInboxNumItems()) }, "|")
+        if key == BL.lastSale and GetTime() - (BL.lastSaleT or 0) < 20 then return end   -- même courrier cliqué deux fois
+        BL.lastSale, BL.lastSaleT = key, GetTime()
+        local name, n = item:match("^(.-)%s*%((%d+)%)$")
+        name = name or item
+        n = tonumber(count) and count > 0 and count or tonumber(n) or tonumber(tostring(subject):match("%((%d+)%)")) or 1
+        local net = money > 0 and money - (dep or 0) or (bid or 0) - (cut or 0)
+        if net <= 0 then return end
+        local id = BL.NameID(name)
+        Log(string.format("vente encaissée : %d x %s, %d net (dépôt %s, commission %s)%s", n, name, net, tostring(dep), tostring(cut), id and "" or ", ni compo ni craft"))
+        if not id then   -- ni compo ni craft : on garde la vente, avec l'objet si le jeu le connaît
+            local _, l = C_Item.GetItemInfo(name)
+            id = type(l) == "string" and tonumber(l:match("item:(%d+)")) or nil
+        end
+        DB.sales[#DB.sales + 1] = { t = time(), id = id, name = name, n = n, net = net }
+        while #DB.sales > 2000 do table.remove(DB.sales, 1) end
+        Hooks.DezSoon()
+        if Hooks.SellSoon then Hooks.SellSoon() end
+        Hooks.JournalChanged()
+    end
+    if hooksecurefunc then
+        for _, f in ipairs({ "TakeInboxMoney", "AutoLootMailItem" }) do
+            if _G[f] then pcall(hooksecurefunc, f, function(i) local ok, err = pcall(BL.Sale, i); if not ok then Log("vente : " .. tostring(err)) end end) end
+        end
+    end
+
+    -----------------------------------------------------------------
+    -- Infobulle des objets de mes sacs : désenchanter, vendre à l'HV ou au PNJ ?
+    -----------------------------------------------------------------
+    function BL.BagTip(tt, data)
+        if not DB or DB.bagTip == false or tt ~= GameTooltip or not Hooks.IsEnchanter() then return end
+        local id = type(data) == "table" and data.id
+        if not id and tt.GetItem then local _, l = tt:GetItem(); id = l and tonumber(l:match("item:(%d+)")) end
+        if not id or (issecretvalue and issecretvalue(id)) then return end
+        local _, _, _, _, _, class = C_Item.GetItemInfoInstant(id)
+        if class ~= 2 and class ~= 4 or (C_Item.GetItemCount(id) or 0) < 1 then return end
+        if C_Item.IsEquippedItem and C_Item.IsEquippedItem(id) then return end
+        local de, need, rank = Hooks.DezVal(id)
+        if de == nil then return end   -- pas désenchantable
+        local set = false
+        for bag = 0, 4 do
+            for slot = 1, C_Container.GetContainerNumSlots(bag) or 0 do
+                local ci = C_Container.GetContainerItemInfo(bag, slot)
+                if ci and ci.itemID == id and InSet(bag, slot) then set = true end
+            end
+        end
+        local bound = false
+        for _, l in ipairs(type(data) == "table" and data.lines or {}) do
+            local t = l.leftText
+            if type(t) == "string" and not (issecretvalue and issecretvalue(t)) and t == ITEM_SOULBOUND then bound = true end
+        end
+        local sold = GetSoldPerDay(id)
+        local ah = not bound and GetAHPrice(id, "sell")
+        local rare = sold and sold < (DB.deMinSold or 1)
+        local pv = select(11, C_Item.GetItemInfo(id))
+        local o = { { "Désenchanter", de and de.de or nil, de and not (need and rank and rank < need) },
+            { "Vendre à l'HV", ah and math.floor(Net(ah) + 0.5) or nil, not rare, bound and "lié" or nil }, { "Vendre au PNJ", pv and pv > 0 and pv or nil, true } }
+        local top, best = 1, nil
+        for _, x in ipairs(o) do
+            if x[2] then
+                top = math.max(top, x[2])
+                if x[3] and (not best or x[2] > best[2]) then best = x end
+            end
+        end
+        if not best then return end
+        tt:AddLine(" ")
+        tt:AddLine("Etchebest CookMaster", AR())
+        for _, x in ipairs(o) do
+            if x[2] then
+                local w, c = math.max(2, math.floor(55 * x[2] / top + 0.5)), x == best and "74:222:128" or "139:145:156"
+                local function T(px, rgb) return px > 0 and "|TInterface\\Buttons\\WHITE8X8:7:" .. px .. ":0:0:8:8:0:8:0:8:" .. rgb .. "|t" or "" end
+                local note = x[1] == "Vendre à l'HV" and sold and "  |cff8b919c" .. (sold < 0.05 and "presque jamais vendu" or Num(sold) .. " vendu par jour") .. "|r" or x[1] == "Désenchanter" and need and rank and rank < need and "  |cfff87171Enchantement " .. need .. "|r" or ""
+                tt:AddDoubleLine((x == best and "|cff4ade80" or "|cffffffff") .. x[1] .. "|r" .. note, "|cffffffff" .. Money(x[2]) .. "|r  " .. T(w, c) .. T(57 - w, "52:55:61"), 1, 1, 1, 1, 1, 1)
+            elseif x[4] then tt:AddDoubleLine(x[1], x[4], 0.55, 0.57, 0.61, 0.55, 0.57, 0.61) end
+        end
+        if set then tt:AddLine("Cet objet fait partie d'un ensemble : garde-le.", 1, 0.7, 0.36) end
+        tt:Show()
+    end
+    do
+        local function Go(tt, data) local ok, err = pcall(BL.BagTip, tt, data); if not ok and not BL.tipErr then BL.tipErr = true; Log("infobulle des sacs : " .. tostring(err)) end end
+        if TooltipDataProcessor and TooltipDataProcessor.AddTooltipPostCall and Enum.TooltipDataType then pcall(TooltipDataProcessor.AddTooltipPostCall, Enum.TooltipDataType.Item, Go)
+        elseif GameTooltip and GameTooltip.HookScript then pcall(GameTooltip.HookScript, GameTooltip, "OnTooltipSetItem", Go) end
     end
 
     -- Remplit les lignes visibles à partir de la position de défilement
@@ -5162,15 +6869,22 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             local r = DRow(k)
             used[k] = true
             if r.pos ~= i then
+                Hooks.AnimEnd("row" .. k .. ".")
                 r.pos = i
                 r:ClearAllPoints()
-                r:SetPoint("TOPLEFT", dv.content, "TOPLEFT", 0, -(i - 1) * ROWH); r:SetPoint("TOPRIGHT", dv.content, "TOPRIGHT", 0, -(i - 1) * ROWH)
+                AS.PutRow(r, 0)
                 r.bg:SetColorTexture(1, 1, 1, i % 2 == 0 and 0.03 or 0)
             end
             r.entry, r.act.entry = e, e
             r:Show()
             r.icon:SetTexture(e.icon)
-            r.name:SetText("|c" .. QHex(e.q) .. e.name .. "|r" .. (buy and e.lvl and "  |cff8b919cniv. " .. e.lvl .. "|r" or "") .. ((e.count or 1) > 1 and "  |cff8b919c× " .. e.count .. "|r" or ""))
+            local sh = buy and DB.ranks ~= false and 30 or 0
+            if (r.shift or 0) ~= sh then
+                r.shift = sh
+                r.icon:SetPoint("LEFT", 13 + sh, 0); r.name:SetPoint("LEFT", 47 + sh, 0)
+            end
+            Hooks.RankTag(r, buy and e.auc and Hooks.Rank(e.rate) or nil, 16, 21)
+            r.name:SetText("|c" .. QHex(e.q) .. e.name .. "|r" .. (buy and e.lvl and "  |cff8b919cniv. " .. e.lvl .. "|r" .. AS.MatTag(e) or "") .. ((e.count or 1) > 1 and "  |cff8b919c× " .. e.count .. "|r" or ""))
             local f = r.f
             r.act:SetShown(not log); r.got:SetShown(log)
             if ignView then for _, fs in pairs(f) do fs:SetText("") end
@@ -5205,40 +6919,252 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             r:SetAlpha((e.verdict == "rank" or e.verdict == "set") and 0.55 or 1)
         end
         for k, r in ipairs(drows) do if not used[k] then r:Hide(); r.entry, r.act.entry = nil, nil end end
+        local m = AS.flip
+        AS.flip = nil
+        if not m then return end
+        for k, r in ipairs(drows) do
+            local j = used[k] and m[AS.RowKey(r.entry)]
+            if j and j ~= r.pos then
+                local d = math.max(-pool, math.min(pool, r.pos - j)) * ROWH
+                Hooks.Anim("row" .. k .. ".", m.dur, function(q) AS.PutRow(r, d * (1 - q)) end)
+            end
+        end
     end
 
     -- Liste d'achat vide après un scan : dit pourquoi, avec l'objet le plus proche d'être rentable
+    -----------------------------------------------------------------
+    -- Mini fenêtre d'achat : le prochain objet en grand, les 4 suivants, et les réglages utiles
+    -----------------------------------------------------------------
+    function AS.BuildMini()
+        local f = CreateFrame("Frame", "EtchebestCookMasterMini", UIParent, "BackdropTemplate"); AS.mf = f
+        f:SetSize(364, 362); f:Hide()
+        Skin(f, C.bg, C.border, "l")
+        Hooks.FxDress(f, 36, 200, 160)
+        f:SetFrameStrata("HIGH"); f:SetClampedToScreen(true)
+        f:SetMovable(true); f:EnableMouse(true); f:RegisterForDrag("LeftButton")
+        f:SetScript("OnDragStart", f.StartMoving)
+        f:SetScript("OnDragStop", function(self) self:StopMovingOrSizing(); DB.miniPos = { x = self:GetLeft(), y = self:GetTop() }; DB.miniFree = true; AS.MiniPlace() end)
+        local t = Label(f, 15, C.text, "LEFT"); t:SetPoint("TOPLEFT", 12, -10)
+        local function Title() t:SetText("Cook|cff" .. AccentHex() .. "Master|r") end
+        Title(); OnAccent(Title)
+        local st = Label(f, 11, C.muted, "LEFT"); st:SetPoint("LEFT", t, "RIGHT", 8, -1); st:SetText("achat dez")
+        local function Tip(b, a, c)
+            b:HookScript("OnEnter", function(self)
+                local T = EtchebestCookMasterTip
+                T:SetOwner(self, "ANCHOR_TOP"); T:AddLine(a, 1, 1, 1); T:AddLine(c, 0.8, 0.8, 0.8, true); T:Show()
+            end)
+            b:HookScript("OnLeave", function() EtchebestCookMasterTip:Hide() end)
+        end
+        local x = FlatButton(f, 22, 22, "×"); x:SetPoint("TOPRIGHT", -10, -7); x:SetScript("OnClick", function() AS.MiniOff() end)
+        Tip(x, "Fermer", "La session reste ouverte tant que l'hôtel des ventes l'est, mais le scan auto et la touche sont en pause. Rouvre la grande fenêtre pour reprendre.")
+        local big = FlatButton(f, 22, 22, ""); big:SetPoint("RIGHT", x, "LEFT", -6, 0)
+        for _, e in ipairs({ { "TOPLEFT", "TOPRIGHT", 1 }, { "BOTTOMLEFT", "BOTTOMRIGHT", 1 }, { "TOPLEFT", "BOTTOMLEFT" }, { "TOPRIGHT", "BOTTOMRIGHT" } }) do   -- petit carré
+            local l = big:CreateTexture(nil, "ARTWORK"); l:SetColorTexture(0.92, 0.93, 0.95, 1)
+            if e[3] then l:SetHeight(1.5) else l:SetWidth(1.5) end
+            local function P(p) return p, big, "CENTER", p:find("LEFT") and -5 or 5, p:find("TOP") and 5 or -5 end
+            l:SetPoint(P(e[1])); l:SetPoint(P(e[2]))
+        end
+        big:SetScript("OnClick", function() AS.MiniOff(); frame:Show() end)
+        Tip(big, "Grande fenêtre", "Marge, prix max, niveaux et liste complète.")
+        f.dock = FlatButton(f, 34, 22, "HV"); f.dock:SetPoint("RIGHT", big, "LEFT", -6, 0)
+        f.dock:SetScript("OnClick", function()
+            DB.miniFree = not DB.miniFree
+            if DB.miniFree then DB.miniPos = { x = f:GetLeft(), y = f:GetTop() } end   -- détachée : elle reste où elle est
+            AS.MiniPlace()
+        end)
+        Tip(f.dock, "Coller à l'hôtel des ventes", "Place la mini à droite de l'hôtel des ventes, alignée en bas, et la fait suivre. La déplacer à la souris la détache.")
+        -- réglages : les mêmes interrupteurs que la grande fenêtre
+        local prev
+        f.tg = {}
+        for i, c in ipairs({ { "Vert", "q2", "deQ2", { 0.12, 1, 0, 1 } }, { "Bleu", "q3", "deQ3", { 0.29, 0.64, 1, 1 } }, { "Auto", "autoB", "deAuto" } }) do
+            local ch = Checkbox(f, c[1])
+            if prev then ch:SetPoint("LEFT", prev, "RIGHT", 4, 0) else ch:SetPoint("TOPLEFT", 11, -44) end
+            ch:SetScript("OnClick", function() local src = dv[c[2]]; src:GetScript("OnClick")(src) end)
+            if c[4] then ch.tcol = c[4]; ch.hv.aApply(ch.hv, 0) end
+            f.tg[i] = { ch, c[3] }; prev = ch
+        end
+        f.mat = FlatButton(f, 100, 22, "Compos"); f.mat:SetPoint("TOPRIGHT", -11, -45)
+        f.mat:SetScript("OnClick", function()
+            local p = dv.mPop
+            if p:IsShown() then p:Hide() else p:ClearAllPoints(); p:SetPoint("TOPLEFT", f, "TOPLEFT", 11, -70); p:Show() end
+            AS.MatPaint()
+        end)
+        -- prochain objet
+        local cd = CreateFrame("Frame", nil, f, "BackdropTemplate"); cd:SetSize(342, 62); cd:SetPoint("TOPLEFT", 11, -76); f.card = cd
+        Skin(cd, C.panel, C.border)
+        cd:EnableMouse(true); cd:SetScript("OnEnter", function(self) if self.entry then RowTip(self) end end); cd:SetScript("OnLeave", function() EtchebestCookMasterTip:Hide() end)
+        cd.icon = cd:CreateTexture(nil, "ARTWORK"); cd.icon:SetSize(42, 42); cd.icon:SetPoint("LEFT", 10, 0); cd.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        cd.gain = Label(cd, 15, C.text, "RIGHT"); cd.gain:SetPoint("TOPRIGHT", -11, -13)
+        cd.rate = Label(cd, 11, C.muted, "RIGHT"); cd.rate:SetPoint("TOPRIGHT", -11, -36)
+        cd.name = Label(cd, 14, C.text, "LEFT"); cd.name:SetWordWrap(false); cd.name:SetPoint("TOPLEFT", 62, -13); cd.name:SetPoint("RIGHT", cd.gain, "LEFT", -6, 0)
+        cd.sub = Label(cd, 11, C.muted, "LEFT"); cd.sub:SetPoint("TOPLEFT", 62, -36)
+        cd.m1 = Label(cd, 13, C.text, "CENTER"); cd.m1:SetPoint("TOP", 0, -14)
+        cd.m2 = Label(cd, 11, C.muted, "CENTER"); cd.m2:SetPoint("TOP", 0, -35); cd.m2:SetWidth(322); cd.m2:SetWordWrap(false)
+        f.buy = FlatButton(f, 342, 36, "Acheter"); f.buy:SetPoint("TOPLEFT", 11, -144); SetFontSafe(f.buy.text, 15)
+        f.buy:SetScript("OnClick", AS.Press)
+        -- suite de la liste
+        local nx = Label(f, 10, C.accent, "LEFT"); nx:SetPoint("TOPLEFT", 12, -194); nx:SetText("ENSUITE"); f.nx = nx
+        OnAccent(function() nx:SetTextColor(unpack(C.accent)) end)
+        f.scan = FlatButton(f, 160, 20, ""); f.scan:SetPoint("TOPRIGHT", -11, -189); SetFontSafe(f.scan.text, 10)
+        f.scan:SetScript("OnClick", function() dv.scan:GetScript("OnClick")(dv.scan) end)
+        f.rows = {}
+        for i = 1, 4 do
+            local r = CreateFrame("Frame", nil, f); r:SetSize(342, 28); r:SetPoint("TOPLEFT", 11, -(213 + (i - 1) * 28))
+            r:EnableMouse(true); r:SetScript("OnEnter", function(self) if self.entry then RowTip(self) end end); r:SetScript("OnLeave", function() EtchebestCookMasterTip:Hide() end)
+            if i % 2 == 0 then local z = r:CreateTexture(nil, "BACKGROUND"); z:SetAllPoints(); z:SetColorTexture(1, 1, 1, 0.045) end
+            r.icon = r:CreateTexture(nil, "ARTWORK"); r.icon:SetSize(20, 20); r.icon:SetPoint("LEFT", 5, 0); r.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+            r.gain = Label(r, 11, C.text, "RIGHT"); r.gain:SetPoint("RIGHT", -5, 0); r.gain:SetWidth(72)
+            r.price = Label(r, 11, C.text, "RIGHT"); r.price:SetPoint("RIGHT", -79, 0); r.price:SetWidth(66)
+            r.name = Label(r, 12, C.text, "LEFT"); r.name:SetWordWrap(false); r.name:SetPoint("LEFT", 32, 0); r.name:SetPoint("RIGHT", -168, 0)
+            r.mat = r:CreateTexture(nil, "ARTWORK"); r.mat:SetSize(14, 14); r.mat:SetPoint("RIGHT", -148, 0); r.mat:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+            f.rows[i] = r
+        end
+        -- budget
+        local bb = f:CreateTexture(nil, "ARTWORK"); bb:SetColorTexture(1, 1, 1, 0.09); bb:SetPoint("TOPLEFT", 11, -331); bb:SetSize(342, 4)
+        f.bar = f:CreateTexture(nil, "ARTWORK", nil, 1); f.bar:SetPoint("TOPLEFT", 11, -331); f.bar:SetSize(1, 4); f.bar:SetColorTexture(AR())
+        OnAccent(function() f.bar:SetColorTexture(AR()) end)
+        f.spent = Label(f, 11, C.chalk, "LEFT"); f.spent:SetPoint("TOPLEFT", 12, -341)
+        f.n = Label(f, 11, C.chalk, "RIGHT"); f.n:SetPoint("TOPRIGHT", -12, -341)
+    end
+    function AS.MiniPlace()
+        local f, ah = AS.mf, _G.AuctionHouseFrame or _G.AuctionFrame
+        local p = type(DB.miniPos) == "table" and DB.miniPos
+        f:ClearAllPoints()
+        if not DB.miniFree and ah then f:SetPoint("BOTTOMLEFT", ah, "BOTTOMRIGHT", 8, 0)
+        elseif p and p.x and p.y then f:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", p.x, p.y)
+        else f:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", (frame:GetRight() or 800) - 364, frame:GetTop() or 600) end
+        f.dock:SetActive(not DB.miniFree)
+    end
+    function AS.MiniOn()
+        if not state.deSess then Chat("commence la session d'abord."); return end
+        if not AS.mf then AS.BuildMini() end
+        local f = AS.mf
+        f:SetScale(frame:GetScale() or 1)
+        AS.MiniPlace()
+        dv.Commit()
+        dv.mPop:Hide(); dv.mPop:SetParent(f); dv.mPop:SetFrameStrata("DIALOG"); dv.mPop:SetClampedToScreen(true)
+        AS.mini = true
+        frame:Hide()
+        f:Show()
+        RefreshDez()
+        AS.Bind()
+    end
+    function AS.MiniOff()
+        if not AS.mini then return end
+        AS.mini = nil
+        AS.mf:Hide()
+        local p = dv.mPop
+        p:Hide(); p:SetParent(dv); p:SetFrameStrata("DIALOG"); p:ClearAllPoints(); p:SetPoint("TOPLEFT", dv.headF, "BOTTOMLEFT", 47, -3)
+        AS.Bind()
+    end
+    Hooks.MiniOff = function() AS.MiniOff() end
+    function AS.MiniPaint()
+        if not AS.mini then return end
+        local f, S = AS.mf, state.deSess
+        local c, e, b = f.card, AS.Next(), state.deBuying
+        local byMat = AS.Any()
+        for i, t in ipairs(f.tg) do
+            if i < 3 then t[1]:SetChecked(AS.Q(i + 1)); t[1]:SetAlpha(byMat and 0.45 or 1)
+            else t[1]:SetChecked(DB[t[2]] and true or false) end
+        end
+        local function Price(x) return Money(x.ah) end
+        local function Gain(x) return "|cff4ade80+" .. Money(x.gain) .. "|r" end
+        local function MatIcon(x) local _, _, _, _, ic = C_Item.GetItemInfoInstant(AS.Main(x.lots) or 0); return ic end
+        c.entry = e
+        local rk = DB.ranks ~= false
+        if f.rkOn ~= rk then   -- place du rang, rendue si on le masque
+            f.rkOn = rk
+            local a, b2 = rk and 34 or 0, rk and 20 or 0
+            c.icon:SetPoint("LEFT", 10 + a, 0); c.name:SetPoint("TOPLEFT", 62 + a, -13); c.sub:SetPoint("TOPLEFT", 62 + a, -36)
+            for _, r in ipairs(f.rows) do r.icon:SetPoint("LEFT", 5 + b2, 0); r.name:SetPoint("LEFT", 32 + b2, 0) end
+        end
+        Hooks.RankTag(c, e and Hooks.Rank(e.rate) or nil, 28, 23)
+        c.icon:SetShown(e and true or false)
+        for _, w in ipairs({ c.name, c.sub, c.gain, c.rate }) do w:SetShown(e and true or false) end
+        c.m1:SetShown(not e); c.m2:SetShown(not e)
+        if e then
+            c.icon:SetTexture(e.icon)
+            c.name:SetText("|c" .. QHex(e.q) .. e.name .. "|r" .. ((e.count or 1) > 1 and "  |cff8b919c× " .. e.count .. "|r" or ""))
+            c.sub:SetText("niv. " .. e.lvl .. AS.MatTag(e) .. "  |cffeef0f2" .. Price(e) .. "|r")
+            c.gain:SetText(Gain(e)); c.rate:SetText(math.floor(e.rate + 0.5) .. " %")
+        elseif Scanning() then if DB.animations ~= false then AS.MiniShine(1.0) end c.m1:SetText(AS.state == "search" and "Vérification des annonces" or "Scan en cours"); c.m2:SetText(AS.Prog())
+        else
+            local why = AS.AutoWhy()
+            c.m1:SetText(#AS.rows > 0 and "Budget ou or insuffisant" or not next(AS.have) and "Pas encore de scan" or "Rien de rentable pour l'instant")
+            c.m2:SetText(why == "budget" and "Budget de la session atteint" or why == "max" and "Scan auto en pause : clique sur Rescanner"
+                or not why and #AS.rows == 0 and string.format("Prochain scan dans %d s", math.max(0, math.ceil((AS.autoAt or 0) - GetTime())))
+                or #AS.rows == 0 and "Coche Auto, ou relance un scan" or "")
+        end
+        local k = AS.KeyText(DB.deKey)
+        f.buy.text:SetText(b and "Achat en cours..." or "Acheter" .. (k and "  |cffe0c4a8[" .. k .. "]|r" or ""))
+        f.buy:SetActive(e and not b and true or false); f.buy:SetAlpha((e or b) and 1 or 0.45)
+        f.scan.text:SetText(dv.scan.text:GetText())
+        -- les 4 suivants qui tiennent aussi dans le budget
+        local i, gold = 0, GetMoney()
+        for _, x in ipairs(S and not AS.Busy() and dv.list or {}) do
+            if i >= 4 then break end
+            if x ~= e and x.auc and not AS.gone[x.auc] and S.spent + x.ah <= S.budget and gold >= x.ah then
+                i = i + 1
+                local r = f.rows[i]
+                r.entry = x; r.icon:SetTexture(x.icon); r.mat:SetTexture(MatIcon(x)); Hooks.RankTag(r, Hooks.Rank(x.rate), 14, 13)
+                r.name:SetText("|c" .. QHex(x.q) .. x.name .. "|r"); r.price:SetText(Price(x)); r.gain:SetText(Gain(x)); r:Show()
+            end
+        end
+        f.nx:SetShown(i > 0)
+        for j = i + 1, 4 do f.rows[j].entry = nil; f.rows[j]:Hide() end
+        if S then
+            f.bar:SetWidth(math.max(1, 342 * math.min(1, S.spent / math.max(1, S.budget))))
+            f.spent:SetText("dépensé " .. Money(S.spent) .. " sur " .. Money(S.budget))
+            f.n:SetText(S.n .. " acheté" .. (S.n > 1 and "s" or ""))
+        end
+    end
+    function AS.ScanText() return (AS.Any() or AS.Lvl()) and "Scanner ces niveaux" or "Scanner tous les niveaux" end
     local function WhyEmpty()
         local on, miss = AS.On(), AS.Missing()
+        if #on == 0 and AS.Any() then return "Tes cases « Niveau » et les tranches choisies dans « Compos » ne vont pas ensemble.\n\nVide les cases « Niveau », ou choisis une autre tranche." end
         if #on == 0 then return "Coche « Vert », « Bleu » ou « Violet » pour voir des annonces." end
-        if #miss == #on then return "Les " .. AS.Names(miss) .. " n'ont pas encore été scannés : clique sur « Ajouter les " .. AS.Names(miss, ", ") .. " »." end
-        if not AS.Covers() then return "Ce scan ne contient que : " .. AS.RngText(AS.rng) .. ".\n\nClique sur « " .. (AS.Lvl() and "Scanner ces niveaux" or "Scanner tous les niveaux") .. " » pour lire les autres." end
+        if next(AS.have) and not AS.Covers() then return "Ce scan ne contient que : " .. (AS.What() or "une partie de l'HV") .. ".\n\nClique sur « " .. AS.ScanText() .. " » pour lire les autres." end
+        if #miss == #on then return "Les " .. AS.Names(miss) .. " n'ont pas encore été scannés : clique sur « " .. (next(AS.have) and "Ajouter" or "Scanner") .. " les " .. AS.Names(miss, ", ") .. " »." end
+        if AS.Any() then
+            local nm, other, sel = {}, 0, AS.Sel()
+            for k = 1, 11 do
+                if sel[k] == true then nm[#nm + 1] = k == 11 and "violets 56 et +" or "niveau " .. AS.RowText(k)
+                elseif sel[k] then for id in pairs(sel[k]) do nm[#nm + 1] = ItemName(id) .. " (" .. AS.RowText(k, true) .. ")" end
+                elseif AS.cnt and AS.cnt[k] then other = other + AS.cnt[k] end
+            end
+            return "Aucune annonce rentable pour : " .. table.concat(nm, ", ") .. "." .. (other > 0 and string.format("\n\n%d annonce%s à d'autres niveaux : « Compos », puis « Tout afficher ».", other, other > 1 and "s" or "") or "")
+        end
         if AS.Lvl() then
             local other = 0
             for _, s in ipairs(AS.snap) do
-                local v = DB["deQ" .. s.q] and not DB.deIgnore[s.id] and not AS.InLvl(s.lvl) and DeValue(s.weapon, s.q, s.lvl)
+                local v = AS.Q(s.q) and not DB.deIgnore[s.id] and not AS.InLvl(s.lvl) and DeValue(s.weapon, s.q, s.lvl)
                 if v and s.min <= PriceLimit(v.de) then other = other + 1 end
             end
             return "Aucune annonce rentable " .. AS.LvlText() .. " avec ces réglages." .. (other > 0 and string.format("\n\n%d objet%s intéressant%s à d'autres niveaux : vide les cases « Niveau » pour tout voir.", other, other > 1 and "s" or "", other > 1 and "s" or "") or "")
         end
         local best
         for q = 2, 4 do
-            local x = DB["deQ" .. q] and AS.near and AS.near[q]
+            local x = AS.Q(q) and AS.near and AS.near[q]
             if x and (not best or x.k < best.k) then best = x end
         end
         local anyLow = false
-        for _, s in ipairs(AS.snap) do if DB["deQ" .. s.q] and not DB.deIgnore[s.id] then anyLow = true; break end end
+        for _, s in ipairs(AS.snap) do if AS.Q(s.q) and not DB.deIgnore[s.id] then anyLow = true; break end end
         if anyLow then return "Aucune annonce avec ces réglages. Baisse la marge ou monte le prix max : le tri se fait sans rescanner." end
         local what = #on == 1 and "objet " .. QN[on[1]][1] or "objet"
         return "Aucun " .. what .. " n'est moins cher que ce que rapporte son dez." .. (best and string.format("\n\nLe plus proche : %s à %s, pour un dez de %s après commission.", ItemName(best.id), Money(best.min), Money(best.de)) or "")
     end
     RefreshDez = function()
-        if not dv or not frame:IsShown() or DB.tab ~= "de" then return end
+        if not dv or not (frame:IsShown() or AS.mini) or DB.tab ~= "de" and not Hooks.Bil.Dez() then return end
         NormalizeSource()
         dv.tsm:SetShown(HasTSM()); dv.auc:SetShown(HasAuc())
         dv.tsm:SetActive(DB.source == "TSM"); dv.auc:SetActive(DB.source ~= "TSM")
         dv.scan:SetAlpha(Hooks.AHOpen() and 1 or 0.5)   -- estompé tant que l'hôtel des ventes est fermé
-        for q = 2, 4 do dv["q" .. q]:SetChecked(DB["deQ" .. q]) end
+        local byMat = dv.view == "buy" and AS.Any()   -- les compos décident : cases estompées, montrant les couleurs cherchées
+        for q = 2, 4 do
+            local w = dv["q" .. q]
+            if byMat then w:SetChecked(AS.Q(q)) else w:SetChecked(DB["deQ" .. q]) end
+            w:SetAlpha(byMat and 0.45 or 1)
+        end
         dv.only:SetChecked(DB.deOnly)
         if not dv.rate:HasFocus() then dv.rate:SetText(Num(DB.deMinSold or 1)) end
         local nIgn = 0
@@ -5249,7 +7175,9 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         dv.vBag:SetActive(not buy and not log and not slot); dv.vBuy:SetActive(buy); dv.vLog:SetActive(log); dv.vSlot:SetActive(slot)
         for _, w in ipairs(dv.bagUI) do w:SetShown(not buy and not log and not slot) end
         for _, w in ipairs({ dv.sf, dv.headF, dv.lines }) do w:SetShown(not slot) end
-        for _, w in ipairs(dv.logUI) do w:SetShown(log) end
+        for _, w in ipairs(dv.logUI) do w:Hide() end   -- la période se choisit en haut de l'onglet Bilan
+        for _, w in ipairs({ dv.vBag, dv.vBuy, dv.vSlot, dv.info }) do w:SetShown(not log) end
+        for _, w in ipairs(dv.logQs) do w:SetShown(log); w:SetActive(log and w.q == dv.logQ) end
         for _, w in ipairs({ dv.q2, dv.q3 }) do w:SetShown(not log) end
         dv.q4:SetShown(not log and not slot)
         dv.autoB:SetShown(buy); dv.autoB:SetChecked(DB.deAuto)
@@ -5261,9 +7189,13 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         end
         dv.info:SetPoint("RIGHT", dv, "TOPRIGHT", log and 0 or -200, -42)
         for _, w in ipairs(dv.buyUI) do w:SetShown(buy) end
+        if not buy then dv.mPop:Hide() end
         AS.Bar()
+        AS.Bind()
+        dv.nextB:SetShown(buy and S and true or false); dv.miniB:SetShown(buy and S and true or false)
         dv.warn:SetShown(buy and not S)
         dv.fin:SetShown(buy and S and true or false)
+        if not log then AS.LogLayout(false, false) end
         SL.sound:SetShown(slot); SL.f:SetShown(slot)
         if slot then
             dv.bar:Hide()
@@ -5280,9 +7212,9 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
                 if not eb:HasFocus() then eb:SetText(DB[key] and Num(DB[key]) or ""); eb:SetBackdropBorderColor(unpack(DB[key] and C.accent or C.border)) end
             end
             dv.scan.text:SetText(Scanning() and "Arrêter le scan" or not next(AS.have) and "Scanner les " .. (#AS.On() > 0 and AS.Names(AS.On(), ", ") or "objets")
-                or not AS.Covers() and (AS.Lvl() and "Scanner ces niveaux" or "Scanner tous les niveaux")
+                or not AS.Covers() and AS.ScanText()
                 or #AS.Missing() > 0 and "Ajouter les " .. AS.Names(AS.Missing(), ", ")
-                or AS.todo > 0 and string.format("Vérifier la suite (%d)", AS.todo) or AS.Lvl() and "Rescanner ces niveaux" or "Rescanner l'HV")
+                or AS.todo > 0 and string.format("Vérifier la suite (%d)", AS.todo) or (AS.Any() or AS.Lvl()) and "Rescanner ces niveaux" or "Rescanner l'HV")
             dv.scan:SetAlpha(S and Hooks.AHOpen() and 1 or 0.5)
         end
         dv.ign:SetActive(ignView)
@@ -5304,7 +7236,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             end
             SortList(list)
             for i = #list, 101, -1 do list[i] = nil end   -- les 100 premières selon le tri ; les suivantes remontent après chaque achat
-        elseif log then list = BL.List()
+        elseif log then list = BL.List(); AS.LogLayout(false, true)
         else list = ScanBags() end
         -- la liste a changé sous la souris : court délai avant d'accepter un nouveau clic
         local sig = {}
@@ -5327,7 +7259,8 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         dv.SyncBar()
         dv.empty:SetShown(#list == 0)
         dv.lines:SetShown(#list > 0)
-        if buy and not S then dv.empty:Hide() end
+        AS.Skel(buy and S and #list == 0 and AS.Busy() and DB.animations ~= false)
+        if buy and (not S or dv.skel and dv.skel:IsShown()) then dv.empty:Hide() end
         AS.emptyT = (log and (dv.per and "Rien sur cette période." or "Aucun achat ni désenchantement enregistré pour l'instant.") or ignView and "Aucun objet ignoré." or buy and (Scanning() and "Scan de l'hôtel des ventes en cours... " .. AS.Prog()
             or next(AS.have) and WhyEmpty() or "Coche les qualités voulues, puis clique sur « Scanner » en haut à droite.") or "Aucun objet à désenchanter dans tes sacs avec ces filtres.")
         dv.empty:SetText(AS.emptyT .. (buy and AS.AutoText() or ""))
@@ -5336,24 +7269,39 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             h.fs:SetTextColor(unpack(on and C.accent or C.chalk))
             h.fs:SetText(log and h.logT or buy and h.buyT or h.bagT)
         end
-        dv.hn:SetText(log and "OBJET" or buy and "OBJET À L'HV" or "OBJET DU SAC"); dv.ha:SetText(log and "OBTENU" or buy and "" or "CONSEIL")
-        dv.hint:SetText(buy and "« Acheter » : achat immédiat, sans confirmation   ·   Clic : voir à l'HV   ·   × : ignorer cet objet" or log and "Survol : détail   ·   Maj + clic : lien   ·   × : retirer la ligne   ·   « Reçu » : commission déduite   ·   « Vente conseil » : prix à l'unité" or dv.hintBag)
+        dv.hn:SetText(log and "OBJET" or buy and "OBJET À L'HV" or "OBJET DU SAC")
+        local rk = buy and DB.ranks ~= false
+        if rk then dv.hn:SetText("OBJET") end   -- plus court : le bouton Compos garde sa place
+        dv.hn:SetPoint("LEFT", rk and 77 or 47, 0)
+        if not dv.hr then dv.hr = Label(dv.headF, 10, C.chalk, "CENTER"); dv.hr:SetPoint("CENTER", dv.headF, "LEFT", 21, 0); dv.hr:SetText("RANG") end
+        dv.hr:SetShown(rk and true or false)
+        dv.ha:SetText(log and "OBTENU" or buy and "" or "CONSEIL")
+        dv.hint:SetText(buy and (S and "Achat immédiat, sans confirmation   ·   × : ignorer" or "« Acheter » : achat immédiat, sans confirmation   ·   Clic : voir à l'HV   ·   × : ignorer cet objet") or log and "Survol : détail   ·   Maj + clic : lien   ·   × : retirer la ligne   ·   « Reçu » : commission déduite   ·   « Vente conseil » : prix à l'unité" or dv.hintBag)
+        AS.Gauge()
+        if buy and S then dv.hint:SetText("") end   -- la jauge prend sa place
         if buy then
+            AS.NextText()
+            AS.MatPaint()
+            AS.MiniPaint()
             local t
             if not S then t = "Session non commencée"
             elseif AS.state == "mats" then t = "Lecture du prix des compos..."
-            elseif AS.state == "browse" then t = string.format("Lecture de l'HV : %d objets", AS.total or 0)
+            elseif AS.state == "browse" then
+                t = "Lecture de l'HV : \1 objets" .. (DB.animations ~= false and " · " .. AS.Prog() or "")
+                AS.Count("totV", AS.total or 0, 0.7)
             elseif AS.state == "filter" then t = "Tri des objets..."
             elseif AS.state == "search" then t = string.format("Vérification %d / %d · %d annonce%s", AS.idx, #AS.keys, AS.count or 0, (AS.count or 0) > 1 and "s" or "")
             else
                 t = string.format("%d annonce%s", AS.count or 0, (AS.count or 0) > 1 and "s" or "")
                 if #AS.rows > 100 then t = t .. string.format(" · 100 premières lignes sur %d", #AS.rows)
                 elseif (AS.count or 0) > #AS.rows then t = t .. string.format(" sur %d ligne%s", #AS.rows, #AS.rows > 1 and "s" or "") end
-                if AS.time then local m = math.floor((GetTime() - AS.time) / 60); t = t .. " · scan " .. (m < 1 and "à l'instant" or "il y a " .. m .. " min") .. (AS.rng and " (" .. AS.RngText(AS.rng) .. ")" or "") end
+                if AS.time then local m = math.floor((GetTime() - AS.time) / 60); t = t .. " · scan " .. (m < 1 and "à l'instant" or "il y a " .. m .. " min") .. (AS.What() and " (" .. AS.What() .. ")" or "") end
             end
-            if S then t = t .. string.format(" · %d acheté%s · dépensé %s sur %s", S.n, S.n > 1 and "s" or "", S.spent > 0 and Money(S.spent) or "0", Money(S.budget)) end
-            dv.info:SetText(t)
-        elseif log then dv.info:SetText(BL.Info())
+            if S then t = t .. string.format(" · %d acheté%s%s · dépensé %s sur %s", S.n, S.n > 1 and "s" or "", S.gain > 0 and " · gain |cff4ade80+|r\2" or "", S.spent > 0 and Money(S.spent) or "0", Money(S.budget)) end
+            AS.Count("gainV", S and S.gain or 0, 0.7)
+            dv.infoT = t
+            AS.InfoSet()
+        elseif log then BL.Paint(list); dv.hint:SetText(BL.Info())
         elseif ignView then dv.info:SetText("Objets ignorés : clique sur « Remettre » pour qu'un objet revienne dans la liste.")
         else
             local t = string.format("%d objet%s", #list, #list > 1 and "s" or "")
@@ -5368,7 +7316,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
     end
     Hooks.RefreshDez = RefreshDez
     Hooks.DezSoon = function()
-        if state.deSoon or not dv or dv.view == "buy" or DB.tab ~= "de" or not frame:IsShown() then return end
+        if state.deSoon or not dv or dv.view == "buy" or DB.tab ~= "de" and not Hooks.Bil.Dez() or not frame:IsShown() then return end
         state.deSoon = true
         C_Timer.After(0.25, function() state.deSoon = false; RefreshDez() end)
     end
@@ -5386,7 +7334,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         for _, c in ipairs({ { "q2", "Vert", "deQ2" }, { "q3", "Bleu", "deQ3" }, { "q4", "Violet", "deQ4" }, { "only", "À dez seulement", "deOnly" } }) do
             local ch = Checkbox(dv, c[2])
             ch:SetPoint("LEFT", prev, "RIGHT", prev == dv.auc and 14 or 6, 0)
-            ch:SetScript("OnClick", function() DB[c[3]] = not DB[c[3]]; Changed() end)
+            ch:SetScript("OnClick", function() AS.QClick(c[3]) end)
             dv[c[1]] = ch; prev = ch
             local col = ({ q2 = { 0.12, 1, 0 }, q3 = { 0.29, 0.64, 1 }, q4 = { 0.78, 0.49, 1 } })[c[1]]   -- couleur de la rareté
             if col then ch.tcol = { col[1], col[2], col[3], 1 }; ch.hv.aApply(ch.hv, 0) end
@@ -5401,7 +7349,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         ab:HookScript("OnEnter", function(self)
             local T = EtchebestCookMasterTip
             T:SetOwner(self, "ANCHOR_BOTTOM"); T:AddLine("Scan automatique", 1, 1, 1)
-            T:AddLine("Tant que rien n'est rentable, le scan repart tout seul après le précédent, avec tes niveaux et tes qualités : 5 secondes si tu cherches les bleus sans les verts, 15 secondes sinon.", 0.8, 0.8, 0.8, true)
+            T:AddLine("Tant que rien n'est rentable, le scan repart tout seul après le précédent, avec tes niveaux et tes compos ou tes couleurs : 5 secondes si tu cherches les bleus sans les verts, 15 secondes sinon.", 0.8, 0.8, 0.8, true)
             T:AddLine("Le son de gros gain du Casino te prévient dès qu'une annonce rentable apparaît, et le scan s'arrête. Il reprend quand la liste est vide. Rien n'est jamais acheté sans ton clic. Son volume se règle dans le Casino.", 0.8, 0.8, 0.8, true)
             T:AddLine("Garde l'hôtel des ventes et cette page ouverts. Une recherche faite ailleurs à l'HV sera interrompue.", 1, 0.7, 0.36, true)
             T:Show()
@@ -5536,15 +7484,23 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         dv.vLog = FlatButton(dv, 54, 20, "Bilan"); dv.vLog:SetPoint("LEFT", dv.vBuy, "RIGHT", 5, 0)
         dv.vLog:SetScript("OnClick", function() dv.view = "log"; dv.ignView = nil; dv.sf:SetVerticalScroll(0); RefreshDez() end)
         dv.logUI = {}
-        for i, c in ipairs({ { "Aujourd'hui", 90, 1 }, { "7 jours", 66, 7 }, { "Tout", 54 } }) do
+        dv.logQs = {}
+        for i, c in ipairs({ { "Aujourd'hui", 90, 1 }, { "Hier", 54, "h" }, { "7 jours", 66, 7 }, { "30 jours", 72, 30 }, { "Tout", 54 } }) do
             local b = FlatButton(dv, c[2], 24, c[1])
             if i == 1 then b:SetPoint("TOPLEFT", 0, 0) else b:SetPoint("LEFT", dv.logUI[i - 1], "RIGHT", 5, 0) end
             b.per = c[3]
-            b:SetScript("OnClick", function() dv.per = c[3]; dv.sf:SetVerticalScroll(0); RefreshDez() end)
+            b:SetScript("OnClick", function() dv.per = c[3]; dv.sf:SetVerticalScroll(0); BL.Go(); RefreshDez() end)
             dv.logUI[i] = b
         end
+        for i, c in ipairs({ { "Bleu", 54, 3, { 0.29, 0.64, 1 } }, { "Vert", 54, 2, { 0.12, 1, 0 } }, { "Toutes", 66 } }) do
+            local b = FlatButton(dv, c[2], 20, c[1])
+            if i == 1 then b:SetPoint("TOPRIGHT", -13, -61) else b:SetPoint("RIGHT", dv.logQs[i - 1], "LEFT", -5, 0) end
+            b.q = c[3]
+            b:SetScript("OnClick", function() dv.logQ = c[3]; dv.sf:SetVerticalScroll(0); BL.Go(); RefreshDez() end)
+            dv.logQs[i] = b
+        end
 
-        dv.vSlot = FlatButton(dv, 62, 20, "Casino"); dv.vSlot:SetPoint("LEFT", dv.vLog, "RIGHT", 5, 0)
+        dv.vSlot = FlatButton(dv, 62, 20, "Casino"); dv.vSlot:SetPoint("LEFT", dv.vBuy, "RIGHT", 5, 0); dv.vLog:Hide()   -- le bilan du dez vit dans l'onglet Bilan
         dv.vSlot:SetScript("OnClick", function() dv.view = "slot"; dv.ignView = nil; RefreshDez() end)
         SL.Build()
         dv.info = Label(dv, 10, C.muted, "LEFT")
@@ -5562,7 +7518,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
                 if DB.deAuto then DB.deAuto = false; Chat("scan auto coupé.") end   -- « Arrêter » veut dire arrêter
                 ScanStop("done")
             elseif state.deSess then
-                if IsShiftKeyDown() or not next(AS.have) or not AS.Covers() then ScanStart()
+                if IsShiftKeyDown() or not next(AS.have) or not AS.Covers() then ScanStart(nil, IsShiftKeyDown())
                 elseif #AS.Missing() > 0 then ScanStart(true)
                 elseif AS.todo > 0 then Verify() else ScanStart() end
             else Chat("lis l'avertissement et commence la session d'abord.") end
@@ -5574,7 +7530,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
                 EtchebestCookMasterTip:AddLine("Cherche les armes et armures vendues moins cher que leur valeur au dez. Les " .. MAXKEYS .. " objets les plus prometteurs sont vérifiés d'affilée.", 0.75, 0.75, 0.75, true)
                 EtchebestCookMasterTip:AddLine("Le scan reste en mémoire : change la marge, le prix ou la qualité, la liste se trie toute seule.", 0.75, 0.75, 0.75, true)
                 EtchebestCookMasterTip:AddLine("Avec des niveaux choisis, seuls ces niveaux sont lus : c'est plus rapide. Les rares objets sans niveau requis peuvent manquer ; vide les cases « Niveau » pour tout lire.", 0.75, 0.75, 0.75, true)
-                if next(AS.have) then EtchebestCookMasterTip:AddLine("Maj + clic : rescanner.", 0.6, 0.8, 1, true) end
+                if next(AS.have) then EtchebestCookMasterTip:AddLine("Maj + clic : tout relire, même ce qui n'a pas changé.", 0.6, 0.8, 1, true) end
                 EtchebestCookMasterTip:Show()
                 return
             end
@@ -5598,7 +7554,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
         sc:HookScript("OnLeave", function() EtchebestCookMasterTip:Hide() end)
         dv.scan = sc
         dv.info:SetPoint("RIGHT", dv, "TOPRIGHT", -200, -42)
-        if ROUND then Hooks.FxPanel(dv, 0, -65, -13, 25) end
+        if ROUND then dv.panelT = Hooks.FxPanel(dv, 0, -65, -13, 25) end
         local pg = CreateFrame("Frame", nil, dv); pg:SetPoint("TOPLEFT", 0, -56); pg:SetPoint("TOPRIGHT", -13, -56); pg:SetHeight(5); pg:Hide(); dv.prog = pg
         local pb = pg:CreateTexture(nil, "BACKGROUND"); pb:SetAllPoints(); pb:SetColorTexture(1, 1, 1, 0.08)
         pg.fill = pg:CreateTexture(nil, "ARTWORK"); pg.fill:SetPoint("TOPLEFT"); pg.fill:SetPoint("BOTTOMLEFT"); pg.fill:SetWidth(1); pg.fill:SetColorTexture(AR())
@@ -5617,6 +7573,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             f:SetHeight(20); f:SetMaxLetters(3)
             f:SetScript("OnEnter", AS.LvlTip)
         end
+        AS.BuildMats(head, dv)
         dv.lvlA:SetScript("OnTabPressed", function() dv.lvlB:SetFocus() end); dv.lvlB:SetScript("OnTabPressed", function() dv.lvlA:SetFocus() end)
         for _, w in ipairs({ dv.lvlA, dv.lvlB, la, ln }) do dv.buyUI[#dv.buyUI + 1] = w end
         dv.heads = {}
@@ -5627,6 +7584,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             h.bagT, h.buyT = c[2], ({ gain = "PROFIT", rate = "MARGE", ah = "PRIX HV", de = "VAL. DEZ" })[c[1]] or c[2]
             h.logT = ({ gain = "VENTE CONSEIL", rate = "MARGE", ah = "REÇU", de = "PAYÉ", vendor = "PROFIT" })[c[1]]
             h:SetScript("OnClick", function()
+                AS.Flip(0.5)
                 if dv.view == "log" then   -- décroissant, croissant, puis retour à l'ordre des dates
                     if dv.logSort ~= c[1] then dv.logSort, dv.logUp = c[1], false
                     elseif not dv.logUp then dv.logUp = true
@@ -5636,7 +7594,7 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             end)
             dv.heads[c[1]] = h
         end
-        OnAccent(function() if DB.tab == "de" then RefreshDez() end end)
+        OnAccent(function() if DB.tab == "de" or Hooks.Bil.Dez() then RefreshDez() end end)
 
         local sf = CreateFrame("ScrollFrame", nil, dv)
         sf:SetPoint("TOPLEFT", 0, -96); sf:SetPoint("BOTTOMRIGHT", -18, 30)
@@ -5674,11 +7632,1378 @@ Hooks.InitDez = function()   -- fonction à part : Lua limite à 200 variables l
             end
         end
         dv.empty = Label(dv, 12, C.muted, "CENTER"); dv.empty:SetPoint("CENTER", 0, -20); dv.empty:Hide()
+        local nb = FlatButton(dv, 340, 22, ""); nb:SetPoint("BOTTOMRIGHT", -18, -3); nb:Hide(); dv.nextB = nb
+        nb.text:SetWidth(324); nb.text:SetWordWrap(false)
+        nb:SetScript("OnClick", AS.Press)
+        nb:HookScript("OnEnter", function(self)
+            local T = EtchebestCookMasterTip
+            T:SetOwner(self, "ANCHOR_TOP"); T:AddLine("Acheter le suivant", 1, 1, 1)
+            T:AddLine("Achète la première ligne qui tient dans ton budget. Un clic = un seul achat, sans confirmation.", 0.8, 0.8, 0.8, true)
+            T:AddLine(DB.deKey and "Touche : " .. AS.KeyText(DB.deKey) .. ". Elle se change dans Options, section Désenchantement." or "Tu peux lui donner une touche dans Options, section Désenchantement.", 1, 0.7, 0.36, true)
+            T:Show()
+        end)
+        nb:HookScript("OnLeave", function() EtchebestCookMasterTip:Hide() end)
+        local mb = FlatButton(dv, 55, 22, "Mini"); mb:SetPoint("RIGHT", nb, "LEFT", -8, 0); mb:Hide(); dv.miniB = mb
+        mb:SetScript("OnClick", AS.MiniOn)
+        mb:HookScript("OnEnter", function(self)
+            local T = EtchebestCookMasterTip
+            T:SetOwner(self, "ANCHOR_TOP"); T:AddLine("Mini fenêtre d'achat", 1, 1, 1)
+            T:AddLine("Réduit l'addon à une petite liste d'achat. La session, l'auto scan et ta touche continuent.", 0.8, 0.8, 0.8, true); T:Show()
+        end)
+        mb:HookScript("OnLeave", function() EtchebestCookMasterTip:Hide() end)
+        dv:HookScript("OnUpdate", function() if dv.view == "buy" then AS.WaitFill() elseif dv.scan.wait then dv.scan.wait:Hide() end end)
+        dv:HookScript("OnHide", AS.Bind)   -- onglet quitté ou fenêtre fermée : la touche est rendue tout de suite
         local hint = Label(dv, 10, C.muted, "LEFT"); hint:SetPoint("BOTTOMLEFT", 2, 2)
+        BL.Build()
+        -- les quatre vues glissent comme les onglets
+        dv.lastV = 1
+        for i, b in ipairs({ dv.vBag, dv.vBuy, dv.vLog, dv.vSlot }) do
+            b:HookScript("OnClick", function()
+                local d = i - dv.lastV
+                dv.lastV = i
+                if d == 0 then return end
+                if i < 4 then Hooks.SlideIn("slidev", dv.sf, { 0, -96 - (dv.off or 0), -18, 30 }, d > 0 and 1 or -1) end
+                if i == 3 then BL.Go(); BL.Scale() end
+            end)
+        end
         dv.hint, dv.hintBag = hint, ("Clic : chercher l'objet et ses compos à l'HV   ·   Maj + clic : lien   ·   « Désenchanter » : détruit l'objet   ·   × : ignorer")
     end
 end
 Hooks.InitDez()
+
+---------------------------------------------------------------------
+-- Onglet « Vendre » : compos et crafts des sacs, prix relu à l'HV, un clic = une mise en vente
+---------------------------------------------------------------------
+Hooks.InitSell = function()
+    local SE = { price = {}, rows = {}, top = 0, view = "s", lock = 0 }
+    Hooks.Sell = SE
+    local AS, BL, sv = Hooks.DezBuyState(), Hooks.DezBilan, nil
+    local ROWH, DUR = 34, { "12 h", "24 h", "48 h" }
+    local COLS = { { "net", 158, 92 }, { "price", 261, 76 }, { "low", 348, 76 }, { "cost", 435, 76 }, { "rate", 522, 56 } }
+    local function Me() return UnitGUID and UnitGUID("player") or (UnitName and UnitName("player") or "?") .. "-" .. (GetRealmName and GetRealmName() or "?") end
+    local function Num(v) return v >= 10 and string.format("%d", v + 0.5) or (string.format("%.1f", v):gsub("%.0$", ""):gsub("%.", ",")) end
+    local function Grey(t) return "|cff8b919c" .. t .. "|r" end
+    -- l'HV ne répond qu'à une recherche à la fois : on laisse passer les scans du dez
+    local function Free() return Hooks.AHOpen() and not AS.Busy() and AS.state ~= "search" and AS.state ~= "prep" and not state.deBuying end
+
+    -- Ce que la compo ou le craft a coûté à l'unité (nil si inconnu)
+    function SE.Costs()
+        local sum, n, o = {}, {}, {}
+        for _, b in ipairs(DB.deBuys) do
+            if b.price and b.got and #b.got == 1 then local g = b.got[1]; sum[g[1]] = (sum[g[1]] or 0) + b.price; n[g[1]] = (n[g[1]] or 0) + g[2] end
+        end
+        for id, v in pairs(sum) do o[id] = v / n[id] end
+        return o
+    end
+    function SE.Bags()
+        local by, out, prod, cost = {}, {}, J().prod, SE.Costs()
+        for bag = 0, 5 do
+            for slot = 1, C_Container.GetContainerNumSlots(bag) or 0 do
+                local ci = C_Container.GetContainerItemInfo(bag, slot)
+                local id = ci and ci.itemID
+                if id and (BL.mat[id] or prod[id]) and not ci.isBound then
+                    local o = by[id]
+                    if not o then
+                        local name, _, q = C_Item.GetItemInfo(id)
+                        local a = not BL.mat[id] and Advice(id)
+                        o = { id = id, n = 0, bag = bag, slot = slot, name = name or ItemName(id), q = q or 1, icon = ci.iconFileID or select(5, C_Item.GetItemInfoInstant(id)),
+                            cost = BL.mat[id] and cost[id] or a and a.unit or nil, rate = GetSoldPerDay(id), mat = BL.mat[id] }
+                        by[id] = o; out[#out + 1] = o
+                    end
+                    o.n = o.n + (ci.stackCount or 1)
+                end
+            end
+        end
+        for _, o in ipairs(out) do SE.Price(o) end
+        table.sort(out, function(a, b) local x, y = (a.u or 0) * a.n, (b.u or 0) * b.n; if x ~= y then return x > y end return a.name < b.name end)
+        return out
+    end
+    -- Prix conseillé : le même que le moins cher de l'HV. Sans annonce en face : le dernier prix connu, ou le coût du craft plus la marge
+    function SE.Price(o)
+        local P, m = SE.price[o.id], GetAHPrice(o.id, "sell")
+        o.fresh = P and GetTime() - P.t < 90 or false
+        o.low = P and P.low or nil
+        local u = P and (P.low or P.mine) or not P and m or nil
+        if not u then
+            local a = not o.mat and Advice(o.id)
+            u = a and a.rec or m
+            if u and u >= 100 then u = math.ceil(u / 100) * 100 end
+        end
+        o.u = u and math.max(1, math.floor(u + 0.5)) or nil
+        o.market = m
+        o.net = o.u and math.floor(o.u * o.n * (1 - AHCut()) + 0.5) or nil
+        o.bad = o.u and m and P and P.low and P.low < m * 0.6 or false   -- quelqu'un casse le prix : on demande confirmation
+        o.loss = o.u and o.cost and o.u * (1 - AHCut()) < o.cost or false
+    end
+
+    -----------------------------------------------------------------
+    -- Lecture des prix à l'HV, un objet après l'autre
+    -----------------------------------------------------------------
+    function SE.Ids()   -- objets affichés dont le prix n'est pas connu ou date
+        local out, seen = {}, {}
+        for _, o in ipairs(SE.list or {}) do
+            local P = SE.price[o.id]
+            if not seen[o.id] and (not P or GetTime() - P.t > 60) then seen[o.id] = true; out[#out + 1] = o.id end
+        end
+        return out
+    end
+    function SE.Read(id)
+        local low, mine, n = nil, nil, C_AuctionHouse.GetNumCommoditySearchResults and C_AuctionHouse.GetNumCommoditySearchResults(id) or 0
+        for i = 1, math.min(n, 60) do
+            local r = C_AuctionHouse.GetCommoditySearchResultInfo(id, i)
+            if r and r.unitPrice then
+                if r.containsOwnerItem or r.containsAccountItem then mine = mine or r.unitPrice end
+                if not low and not ((r.containsOwnerItem or r.containsAccountItem) and (r.numOwnerItems or r.quantity or 0) >= (r.quantity or 0)) then low = r.unitPrice end
+            end
+        end
+        if n == 0 and SE.key then
+            for i = 1, math.min(C_AuctionHouse.GetNumItemSearchResults(SE.key) or 0, 60) do
+                local r = C_AuctionHouse.GetItemSearchResultInfo(SE.key, i)
+                local p = r and r.buyoutAmount and r.buyoutAmount / math.max(1, r.quantity or 1)
+                if p and p > 0 then
+                    if r.containsOwnerItem or r.containsAccountItem then mine = math.min(mine or p, p) else low = math.min(low or p, p) end
+                end
+            end
+        end
+        SE.price[id] = { low = low, mine = mine, t = GetTime() }
+    end
+    function SE.Tick()
+        C_Timer.After(0.3, SE.Tick)
+        if not sv or not sv:IsShown() or not frame:IsShown() then return end
+        if SE.asked and GetTime() > SE.asked + 5 then   -- pas de réponse : prix connu gardé, on passe au suivant
+            Log("vente : pas de réponse de l'HV pour " .. tostring(SE.cur)); SE.price[SE.cur] = SE.price[SE.cur] or { t = GetTime() }; SE.price[SE.cur].t = GetTime(); SE.asked = nil; SE.Refresh()
+        end
+        if SE.asked or not Free() or not (C_AuctionHouse and C_AuctionHouse.SendSearchQuery and C_AuctionHouse.MakeItemKey) then return end
+        if C_AuctionHouse.IsThrottledMessageSystemReady and not C_AuctionHouse.IsThrottledMessageSystemReady() then return end
+        if SE.ownAsk and C_AuctionHouse.QueryOwnedAuctions then
+            SE.ownAsk = nil
+            pcall(C_AuctionHouse.QueryOwnedAuctions, {})
+            return
+        end
+        local id = SE.want or SE.Ids()[1]
+        if not id then return end
+        SE.want = nil
+        SE.cur, SE.key, SE.asked = id, C_AuctionHouse.MakeItemKey(id), GetTime()
+        AS.own, AS.loaded = true, nil
+        local so = Enum.AuctionHouseSortOrder
+        local ok, err = pcall(C_AuctionHouse.SendSearchQuery, SE.key, so and { { sortOrder = so.Price or so.Buyout or 0, reverseSort = false } } or {}, false)
+        AS.own = false
+        if not ok then Log("vente, recherche : " .. tostring(err)); SE.asked = nil; SE.price[id] = { t = GetTime() } end
+    end
+
+    -----------------------------------------------------------------
+    -- Mise en vente et annulation : toujours pendant un vrai clic
+    -----------------------------------------------------------------
+    function SE.Post(o, force)
+        if GetTime() < SE.lock or SE.posting then return end
+        if not Hooks.AHOpen() then Chat("ouvre l'hôtel des ventes d'abord."); return end
+        if not Free() then Chat("attends la fin du scan pour vendre."); return end
+        SE.Price(o)   -- l'âge du prix est jugé maintenant, pas au dernier affichage
+        if not o.fresh then SE.want = o.id; o.wait = true; SE.Refresh(); return end
+        if not o.u then Chat("aucun prix connu pour « " .. o.name .. " » : mets-le en vente à la main la première fois."); return end
+        if o.bad and not force then
+            Chat("« " .. o.name .. " » : le moins cher est à " .. Money(o.low) .. ", bien en dessous du prix habituel (" .. Money(o.market) .. "). Maj + clic pour vendre quand même.")
+            return
+        end
+        local loc = ItemLocation and ItemLocation:CreateFromBagAndSlot(o.bag, o.slot)
+        if not loc or C_Item.DoesItemExist and not C_Item.DoesItemExist(loc) then SE.Refresh(); return end
+        local st = C_AuctionHouse.GetItemCommodityStatus and C_AuctionHouse.GetItemCommodityStatus(loc)
+        local com = st ~= (Enum.ItemCommodityStatus and Enum.ItemCommodityStatus.Item or 1)
+        local max = C_AuctionHouse.GetAvailablePostCount and C_AuctionHouse.GetAvailablePostCount(loc)
+        local n, dur = math.max(1, math.min(o.n, max and max > 0 and max or o.n)), DB.sellDur or 2
+        SE.posting = { o = o, n = n, u = o.u, t = GetTime(), had = C_Item.GetItemCount(o.id) or 0 }
+        SE.lock = GetTime() + 0.5
+        local ok, need
+        if com then
+            ok, need = pcall(C_AuctionHouse.PostCommodity, loc, dur, n, o.u)
+            if ok and need and C_AuctionHouse.ConfirmPostCommodity then ok, need = pcall(C_AuctionHouse.ConfirmPostCommodity, loc, dur, n, o.u) end
+        else
+            ok, need = pcall(C_AuctionHouse.PostItem, loc, dur, n, nil, o.u)
+            if ok and need and C_AuctionHouse.ConfirmPostItem then ok, need = pcall(C_AuctionHouse.ConfirmPostItem, loc, dur, n, nil, o.u) end
+        end
+        Log(string.format("vente : %d x %s à %d l'unité, %s, %s", n, o.name, o.u, com and "marchandise" or "objet", ok and "envoyé" or "refusé : " .. tostring(need)))
+        if not ok then SE.posting = nil; Chat("mise en vente refusée par le jeu (détail dans /ecm log)."); SE.Refresh(); return end
+        local p = SE.posting
+        C_Timer.After(5, function()
+            if SE.posting ~= p then return end
+            SE.Done((C_Item.GetItemCount(o.id) or 0) < p.had, "le jeu n'a pas confirmé la mise en vente de « " .. o.name .. " ».")
+        end)
+        SE.Refresh()
+    end
+    function SE.Done(ok, why)
+        local p = SE.posting
+        SE.posting = nil
+        if not p then return end
+        if ok then
+            local P = SE.price[p.o.id] or { t = GetTime() }
+            P.mine = math.min(P.mine or p.u, p.u); SE.price[p.o.id] = P
+            SE.last = SE.last or {}; SE.last[p.o.id] = p.u   -- sert à relire le prix à l'unité de mes enchères
+            SE.ownAsk = true
+            SE.Fx(p.o)
+            SE.sold = p.o.id; SE.soldT = GetTime()
+        elseif why then Chat(why) end
+        SE.Refresh()
+    end
+    function SE.Cancel(o)
+        if GetTime() < SE.lock or SE.posting then return end
+        if not Free() then Chat("attends la fin du scan."); return end
+        local aid = o.aids[1]
+        SE.lock = GetTime() + 0.8
+        if C_AuctionHouse.CanCancelAuction and not C_AuctionHouse.CanCancelAuction(aid) then Chat("cette vente ne peut plus être annulée."); return end
+        local ok, err = pcall(C_AuctionHouse.CancelAuction, aid)
+        Log("vente, annulation " .. tostring(aid) .. " : " .. (ok and "envoyée" or tostring(err)))
+        if ok then SE.ownAsk = true else Chat("annulation refusée par le jeu (détail dans /ecm log).") end
+    end
+
+    -- Mes enchères en cours, gardées pour le Bilan
+    function SE.ReadOwned()
+        local l = {}
+        for i = 1, C_AuctionHouse.GetNumOwnedAuctions and C_AuctionHouse.GetNumOwnedAuctions() or 0 do
+            local r = C_AuctionHouse.GetOwnedAuctionInfo(i)
+            local id = r and r.itemKey and r.itemKey.itemID
+            local p, n = r and (r.buyoutAmount or r.bidAmount), r and r.quantity or 1
+            if id and p and p > 0 and (r.status or 0) == 0 then
+                local ref = SE.last and SE.last[id] or GetAHPrice(id, "sell")   -- le montant est à l'unité ou pour le lot : on garde le plus plausible
+                if n > 1 and ref and math.abs(p / n - ref) < math.abs(p - ref) then p = p / n end
+                l[#l + 1] = { id = id, n = n, u = math.floor(p + 0.5), aid = r.auctionID, left = r.timeLeftSeconds and GetTime() + r.timeLeftSeconds or nil }
+            end
+        end
+        DB.owned[Me()] = { t = time(), l = l }
+    end
+    function SE.Owned()
+        local by, out = {}, {}
+        local own = DB.owned[Me()]
+        for _, x in ipairs(own and time() - own.t < 48 * 3600 and own.l or {}) do
+            local k = x.id .. ":" .. x.u
+            local o = by[k]
+            if not o then
+                local name, _, q = C_Item.GetItemInfo(x.id)
+                o = { id = x.id, n = 0, u = x.u, aids = {}, name = name or ItemName(x.id), q = q or 1, icon = select(5, C_Item.GetItemInfoInstant(x.id)), left = x.left, rate = GetSoldPerDay(x.id) }
+                by[k] = o; out[#out + 1] = o
+            end
+            o.n = o.n + x.n
+            o.aids[#o.aids + 1] = x.aid
+        end
+        for _, o in ipairs(out) do
+            local P = SE.price[o.id]
+            o.low, o.net = P and P.low, math.floor(o.u * o.n * (1 - AHCut()) + 0.5)
+            o.cut = o.low and o.low < o.u or false
+        end
+        table.sort(out, function(a, b) if a.cut ~= b.cut then return a.cut end if a.net ~= b.net then return a.net > b.net end return a.name < b.name end)
+        return out
+    end
+
+    -----------------------------------------------------------------
+    -- Affichage
+    -----------------------------------------------------------------
+    function SE.Fx(o)   -- mise en vente confirmée : la ligne part à droite en vert
+        if DB.animations == false or not sv:IsShown() then return end
+        local r
+        for _, x in ipairs(SE.rows) do if x:IsShown() and x.o and x.o.id == o.id then r = x end end
+        if not r then return end
+        local g = SE.ghost
+        if not g then
+            g = CreateFrame("Frame", nil, sv.list); SE.ghost = g
+            g:SetHeight(ROWH); g:SetFrameLevel(sv.list:GetFrameLevel() + 12)
+            local bg = g:CreateTexture(nil, "BACKGROUND"); bg:SetAllPoints(); bg:SetColorTexture(0.11, 0.33, 0.20, 1)
+            g.icon = g:CreateTexture(nil, "ARTWORK"); g.icon:SetSize(21, 21); g.icon:SetPoint("LEFT", 13, 0); g.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+            g.name = Label(g, 13, C.text, "LEFT"); g.name:SetPoint("LEFT", 47, 0)
+            g.ok = Label(g, 13, { 0.29, 0.87, 0.5, 1 }, "CENTER"); g.ok:SetPoint("RIGHT", -21, 0); g.ok:SetWidth(114); g.ok:SetText("En vente")
+        end
+        g.icon:SetTexture(o.icon); g.name:SetText(o.name)
+        local y, w = -(r.i - 1) * ROWH, Hooks.Num(sv.list:GetWidth()) or 880
+        g:Show()
+        Hooks.Anim("sellghost", 0.45, function(_, k)
+            g:SetPoint("TOPLEFT", w * k * k, y); g:SetPoint("TOPRIGHT", w * k * k, y); g:SetAlpha(1 - k * k)
+        end, function() g:Hide() end)
+    end
+    function SE.Tip(r)
+        local o, T = r.o, EtchebestCookMasterTip
+        if not o then return end
+        T:SetOwner(r, "ANCHOR_BOTTOMRIGHT")
+        T:AddLine("|c" .. SE.Hex(o) .. o.name .. "|r")
+        if SE.view == "s" then
+            T:AddDoubleLine(o.low and "Le moins cher à l'HV" or o.fresh and "Personne d'autre n'en vend" or "Prix à l'HV", o.low and Money(o.low) or o.fresh and "—" or "pas encore relu", 0.7, 0.7, 0.7, 1, 1, 1)
+            if o.u then T:AddDoubleLine("Ton prix à l'unité", Money(o.u), 0.7, 0.7, 0.7, 1, 1, 1) end
+            if o.cost then T:AddDoubleLine("Ce que ça t'a coûté à l'unité", Money(math.floor(o.cost + 0.5)), 0.7, 0.7, 0.7, 1, 1, 1) end
+            if o.net then T:AddDoubleLine("Tu reçois si tout part", Money(o.net), 0.7, 0.7, 0.7, 0.29, 0.87, 0.5) end
+            if C_AuctionHouse and C_AuctionHouse.CalculateCommodityDeposit and Hooks.AHOpen() and o.mat then
+                local ok, d = pcall(C_AuctionHouse.CalculateCommodityDeposit, o.id, DB.sellDur or 2, o.n)
+                if ok and type(d) == "number" and d > 0 then T:AddDoubleLine("Dépôt, rendu si ça se vend", Money(d), 0.7, 0.7, 0.7, 1, 1, 1) end
+            end
+            if o.bad then T:AddLine("Quelqu'un vend bien en dessous du prix habituel. Attendre vaut sûrement mieux. Maj + clic pour vendre quand même.", 1, 0.7, 0.36, true)
+            elseif o.loss then T:AddLine("À ce prix, tu ne rembourses pas ce que ça t'a coûté.", 1, 0.5, 0.45, true) end
+            T:AddLine("« Vendre » met tout en vente d'un coup, sans confirmation.", 0.55, 0.57, 0.61, true)
+        else
+            T:AddDoubleLine("Ton prix à l'unité", Money(o.u), 0.7, 0.7, 0.7, 1, 1, 1)
+            if o.low then T:AddDoubleLine("Le moins cher des autres", Money(o.low), 0.7, 0.7, 0.7, 1, 1, 1) end
+            if o.cut then T:AddLine("« Annuler » retire une vente à la fois. L'objet revient dans ta boîte aux lettres et le dépôt est perdu. Récupère-le, puis remets-le en vente d'ici.", 1, 0.7, 0.36, true) end
+        end
+        T:Show()
+    end
+    function SE.Hex(o) return ({ [2] = "ff1eff00", [3] = "ff4aa3ff", [4] = "ffc77dff" })[o.q] or "ffffffff" end
+    function SE.Row(i)
+        local r = SE.rows[i]
+        if r then return r end
+        r = CreateFrame("Button", nil, sv.list); SE.rows[i] = r
+        r.i = i
+        r:SetHeight(ROWH); r:SetPoint("TOPLEFT", 0, -(i - 1) * ROWH); r:SetPoint("TOPRIGHT", 0, -(i - 1) * ROWH)
+        r.bg = r:CreateTexture(nil, "BACKGROUND"); r.bg:SetAllPoints()
+        r.hl = r:CreateTexture(nil, "BACKGROUND", nil, 1); r.hl:SetAllPoints(); r.hl:SetColorTexture(1, 1, 1, 0.05); r.hl:Hide()
+        r.icon = r:CreateTexture(nil, "ARTWORK"); r.icon:SetSize(21, 21); r.icon:SetPoint("LEFT", 13, 0); r.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        r.name = Label(r, 13, C.text, "LEFT"); r.name:SetPoint("LEFT", 47, 0); r.name:SetPoint("RIGHT", -590, 0); r.name:SetWordWrap(false)
+        r.f = {}
+        for _, c in ipairs(COLS) do local f = Label(r, 13, C.text, "RIGHT"); f:SetPoint("RIGHT", -c[2], 0); f:SetWidth(c[3]); f:SetWordWrap(false); r.f[c[1]] = f end
+        r.act = FlatButton(r, 114, 24, "Vendre"); r.act:SetPoint("RIGHT", -21, 0)
+        r.act:SetScript("OnClick", function()
+            local o = r.o
+            if not o then return end
+            if SE.view == "s" then SE.Post(o, IsShiftKeyDown()) elseif o.cut then SE.Cancel(o) end
+        end)
+        r:SetScript("OnEnter", function(self) self.hl:Show(); SE.Tip(self) end)
+        r:SetScript("OnLeave", function(self) self.hl:Hide(); EtchebestCookMasterTip:Hide() end)
+        r.act:HookScript("OnEnter", function() r.hl:Show(); SE.Tip(r) end)
+        r.act:HookScript("OnLeave", function() r.hl:Hide(); EtchebestCookMasterTip:Hide() end)
+        return r
+    end
+    function SE.Refresh()
+        if not sv or not sv:IsShown() or not frame:IsShown() then return end
+        NormalizeSource()
+        local open, sell = Hooks.AHOpen(), SE.view == "s"
+        local bags, own = SE.Bags(), SE.Owned()
+        local nCut = 0
+        for _, o in ipairs(own) do if o.cut then nCut = nCut + 1 end end
+        sv.vs.text:SetText(string.format("À mettre en vente (%d)", #bags)); sv.vo.text:SetText(string.format("En vente (%d)", #own))
+        sv.vs:SetActive(sell); sv.vo:SetActive(not sell)
+        for i, b in ipairs(sv.dur) do b:SetActive((DB.sellDur or 2) == i); b:SetShown(sell) end
+        sv.dl:SetShown(sell)
+        local old = SE.list
+        SE.list = sell and bags or own
+        local list = SE.list
+        local fit = math.max(1, math.floor((Hooks.Num(sv.list:GetHeight()) or 350) / ROWH))
+        SE.maxTop = math.max(0, #list - fit)
+        SE.top = math.max(0, math.min(SE.maxTop, SE.top))
+        local sum = 0
+        for _, o in ipairs(list) do sum = sum + (o.net or 0) end
+        for i = 1, math.max(fit, #SE.rows) do
+            local o = i <= fit and list[SE.top + i]
+            if o then
+                local r = SE.Row(i)
+                r.o = o
+                r:Show()
+                r.bg:SetColorTexture(1, 1, 1, (SE.top + i) % 2 == 0 and 0.03 or 0)
+                r.icon:SetTexture(o.icon)
+                r.name:SetText("|c" .. SE.Hex(o) .. o.name .. "|r  " .. Grey("× " .. o.n))
+                r.f.rate:SetText(o.rate and (o.rate < 0.05 and "< 0,1" or Num(o.rate)) or Grey("?"))
+                r.f.low:SetText(o.low and Money(o.low) or Grey(SE.price[o.id] and "—" or "..."))
+                r.f.price:SetText(o.u and ((o.cut or o.bad) and "|cffffb35c" or "|cffffffff") .. Money(o.u) .. "|r" or Grey("?"))
+                r.f.net:SetText(o.net and "|cff4ade80+|r" .. Money(o.net) or Grey("—"))
+                if sell then
+                    r.f.cost:SetText(o.cost and (o.loss and "|cfff87171" or "|cffffffff") .. Money(math.floor(o.cost + 0.5)) .. "|r" or Grey("—"))
+                    local busy = SE.posting and SE.posting.o.id == o.id
+                    r.act.text:SetText(busy and "En cours..." or SE.want == o.id and "Vérif..." or o.bad and "Prix cassé" or "Vendre")
+                    r.act:SetAlpha(open and 1 or 0.5)
+                    r.act.sell = not o.bad and { 0.29, 0.87, 0.50 } or { 1, 0.70, 0.36 }
+                else
+                    local left = o.left and o.left - GetTime()
+                    r.f.cost:SetText(left and left > 0 and (left >= 3600 and math.floor(left / 3600) .. " h" or math.ceil(left / 60) .. " min") or Grey("—"))
+                    r.act.text:SetText(o.cut and "Annuler" or "En tête")
+                    r.act:SetAlpha(o.cut and (open and 1 or 0.5) or 0.6)
+                    r.act.sell = o.cut and { 0.97, 0.44, 0.44 } or { 0.55, 0.57, 0.61 }
+                end
+                local a = r.act.sell
+                if not r.act.hov then r.act.text:SetTextColor(a[1], a[2], a[3]) end
+            elseif SE.rows[i] then SE.rows[i]:Hide(); SE.rows[i].o = nil end
+        end
+        sv.hc:SetText(sell and "COÛT" or "TEMPS")
+        sv.lines:SetShown(#list > 0)
+        local t
+        if not open then t = "Ouvre l'hôtel des ventes pour relire les prix et vendre."
+        elseif #list == 0 then t = ""
+        elseif #SE.Ids() > 0 then t = string.format("Lecture des prix : encore %d", #SE.Ids())
+        elseif sell then t = "Si tout part : |cff4ade80+|r" .. Money(sum) .. ", commission déduite"
+        else t = "Tu attends |cff4ade80+|r" .. Money(sum) .. (nCut > 0 and "   ·   |cfff87171" .. nCut .. " vente" .. (nCut > 1 and "s ne sont plus les moins chères" or " n'est plus la moins chère") .. "|r" or "   ·   |cff4ade80tu es le moins cher partout|r") end
+        sv.info:SetText(t)
+        sv.empty:SetShown(#list == 0)
+        sv.empty:SetText(sell and "Rien à vendre : ni compo de désenchantement, ni objet que tu as fabriqué dans tes sacs." or "Aucune vente en cours connue.\nLa liste se met à jour quand l'hôtel des ventes est ouvert.")
+    end
+    Hooks.SellSoon = function()
+        if SE.soon or not sv or not sv:IsShown() or not frame:IsShown() then return end
+        SE.soon = true
+        C_Timer.After(0.25, function() SE.soon = nil; SE.Refresh() end)
+    end
+    function SE.Build()
+        sv = CreateFrame("Frame", nil, frame); frame.sv = sv
+        sv:SetPoint("TOPLEFT", 21, -104); sv:SetPoint("BOTTOMRIGHT", -21, 13); sv:Hide()
+        local function View(v) return function() SE.view, SE.top = v, 0; SE.ownAsk = true; FadeIn(sv.list); SE.Refresh() end end
+        sv.vs = FlatButton(sv, 170, 24, ""); sv.vs:SetPoint("TOPLEFT", 0, 0); sv.vs:SetScript("OnClick", View("s"))
+        sv.vo = FlatButton(sv, 110, 24, ""); sv.vo:SetPoint("LEFT", sv.vs, "RIGHT", 5, 0); sv.vo:SetScript("OnClick", View("o"))
+        sv.dur = {}
+        for i = 3, 1, -1 do
+            local b = FlatButton(sv, 48, 24, DUR[i]); sv.dur[i] = b
+            if i == 3 then b:SetPoint("TOPRIGHT", 0, 0) else b:SetPoint("RIGHT", sv.dur[i + 1], "LEFT", -5, 0) end
+            b:SetScript("OnClick", function() DB.sellDur = i; SE.Refresh() end)
+        end
+        sv.dl = Label(sv, 11, C.text, "RIGHT"); sv.dl:SetPoint("RIGHT", sv.dur[1], "LEFT", -10, 0); sv.dl:SetText("Durée")
+        sv.info = Label(sv, 11, C.muted, "LEFT"); sv.info:SetPoint("TOPLEFT", 2, -35)
+        if ROUND then Hooks.FxPanel(sv, 0, -61, 0, 25) end
+        local hd = CreateFrame("Frame", nil, sv); hd:SetPoint("TOPLEFT", 0, -66); hd:SetPoint("TOPRIGHT", 0, -66); hd:SetHeight(20)
+        local hn = Label(hd, 10, C.chalk, "LEFT"); hn:SetPoint("LEFT", 47, 0); hn:SetText("OBJET")
+        for _, c in ipairs(COLS) do
+            local h = Label(hd, 10, C.chalk, "RIGHT"); h:SetPoint("RIGHT", -c[2], 0)
+            h:SetText(({ net = "TU REÇOIS", price = "TON PRIX", low = "MOINS CHER", cost = "COÛT", rate = "VENTES/J" })[c[1]])
+            if c[1] == "cost" then sv.hc = h end
+        end
+        sv.list = CreateFrame("Frame", nil, sv); sv.list:SetPoint("TOPLEFT", 0, -92); sv.list:SetPoint("BOTTOMRIGHT", 0, 30)
+        sv.list:EnableMouseWheel(true)
+        sv.list:SetScript("OnMouseWheel", function(_, d)
+            local t = math.max(0, math.min(SE.maxTop or 0, SE.top - d))
+            if t ~= SE.top then SE.top = t; SE.Refresh() end
+        end)
+        sv.list:SetScript("OnSizeChanged", function() SE.Refresh() end)
+        local lines = CreateFrame("Frame", nil, sv); sv.lines = lines; lines:SetAllPoints(sv.list); lines:SetFrameLevel(sv.list:GetFrameLevel() + 3)
+        for i, c in ipairs(COLS) do
+            for _, x in ipairs(i == 1 and { c[2] - 9, c[2] + c[3] + 5 } or { c[2] + c[3] + 5 }) do
+                local t = lines:CreateTexture(nil, "OVERLAY")
+                t:SetColorTexture(C.chalk[1], C.chalk[2], C.chalk[3], 0.14); t:SetWidth(1); NoSnap(t)
+                t:SetPoint("TOPRIGHT", -x, -8); t:SetPoint("BOTTOMRIGHT", -x, 8)
+            end
+        end
+        sv.empty = Label(sv, 12, C.muted, "CENTER"); sv.empty:SetPoint("CENTER", 0, -10)
+        local hint = Label(sv, 10, C.muted, "LEFT"); hint:SetPoint("BOTTOMLEFT", 2, 2)
+        hint:SetText("« Vendre » : tout le lot, tout de suite   ·   Prix à l'unité, aligné sur le moins cher   ·   Survol : détail")
+        sv:SetScript("OnShow", function() SE.ownAsk = true end)
+        C_Timer.After(1, SE.Tick)
+    end
+
+    local ev = CreateFrame("Frame"); SE.ev = ev
+    ev:SetScript("OnEvent", function(_, event, a1)
+        if event == "COMMODITY_SEARCH_RESULTS_UPDATED" or event == "ITEM_SEARCH_RESULTS_UPDATED" then
+            local id = type(a1) == "table" and a1.itemID or a1
+            if SE.asked and id == SE.cur then
+                SE.asked = nil
+                local ok, err = pcall(SE.Read, id)
+                if not ok then Log("vente, prix illisible : " .. tostring(err)); SE.price[id] = { t = GetTime() } end
+                SE.Refresh()
+            end
+        elseif event == "AUCTION_HOUSE_AUCTION_CREATED" then SE.Done(true)
+        elseif event == "AUCTION_HOUSE_SHOW_ERROR" and SE.posting then
+            local why = tostring(a1)
+            for k, v in pairs(Enum.AuctionHouseError or {}) do if v == a1 then why = k end end
+            Log("vente refusée par l'HV : " .. why)
+            SE.Done(false, "mise en vente refusée par l'HV (" .. why .. ").")
+        elseif event == "OWNED_AUCTIONS_UPDATED" then
+            local ok, err = pcall(SE.ReadOwned)
+            if not ok then Log("mes ventes illisibles : " .. tostring(err)) end
+            Hooks.SellSoon(); Hooks.DezSoon(); Hooks.JournalChanged()
+        elseif event == "AUCTION_CANCELED" then SE.ownAsk = true
+        elseif event == "AUCTION_HOUSE_SHOW" then SE.ownAsk = true; C_Timer.After(0.5, function() SE.Refresh() end)
+        elseif event == "AUCTION_HOUSE_CLOSED" then SE.asked, SE.want, SE.posting = nil, nil, nil; C_Timer.After(0.3, function() SE.Refresh() end) end
+    end)
+    for _, n in ipairs({ "COMMODITY_SEARCH_RESULTS_UPDATED", "ITEM_SEARCH_RESULTS_UPDATED", "AUCTION_HOUSE_AUCTION_CREATED", "AUCTION_HOUSE_SHOW_ERROR", "OWNED_AUCTIONS_UPDATED", "AUCTION_CANCELED",
+        "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED" }) do pcall(ev.RegisterEvent, ev, n) end
+end
+Hooks.InitSell()
+
+---------------------------------------------------------------------
+-- Onglet « Bilan » : résumé, toutes les ventes HV, achats, crafts et dez, sur une même période
+---------------------------------------------------------------------
+Hooks.InitBil = function()
+    local B = { page = "vue", kind = {}, rows = {}, crow = {}, act = {}, strips = {}, lines = {}, top = 0, k = 1, q = "", wait = {}, sort = "g" }
+    Hooks.Bil = B
+    local BL, AS, bv = Hooks.DezBilan, Hooks.DezBuyState(), nil
+    local ROWH = 34
+    local PAGES = { { "vue", "Vue d'ensemble", 112 }, { "obj", "Par objet", 78 }, { "his", "Historique", 82 }, { "dez", "Dez", 48 }, { "cra", "Crafts", 60 } }
+    local ACT = { { "dez", "Désenchantement" }, { "craft", "Crafts" }, { "compo", "Composants revendus" }, { "autre", "Autres objets" } }
+    local QC = { [2] = "ff1eff00", [3] = "ff4aa3ff", [4] = "ffc77dff" }
+    local function R(v) return math.floor(v + 0.5) end
+    local function Grey(t) return "|cff8b919c" .. t .. "|r" end
+    local RAW = { [2318] = true, [2319] = true, [4234] = true, [4304] = true, [8170] = true, [2934] = true }   -- cuirs bruts : dépecés ou revendus, pas des crafts
+    function B.Dez() return DB and DB.tab == "journal" and B.page == "dez" and frame.dv ~= nil end
+    function B.Name(id)   -- nom de l'objet, demandé au jeu s'il ne l'a pas encore
+        local n = C_Item.GetItemInfo(id)
+        if n then return n end
+        n = C_Item.GetItemNameByID and C_Item.GetItemNameByID(id)
+        if not B.wait[id] then B.wait[id] = true; if C_Item.RequestLoadItemDataByID then pcall(C_Item.RequestLoadItemDataByID, id) end end
+        return n or ItemName(id)
+    end
+
+    -----------------------------------------------------------------
+    -- Historique de TSM : ses ventes et achats HV, copiés une fois puis complétés à chaque session
+    -----------------------------------------------------------------
+    function B.Import()
+        if B.done then return end
+        B.done = true
+        local db = type(TradeSkillMasterDB) == "table" and TradeSkillMasterDB
+        if not db then return end
+        local realm, all, mine, n = GetRealmName and GetRealmName() or "", {}, false, 0
+        for k, v in pairs(db) do
+            local r, w = tostring(k):match("^r@(.-)@internalData@csv(%a+)$")
+            if r and (w == "Sales" or w == "Buys") and type(v) == "string" then all[#all + 1] = { r, w, v }; if r == realm then mine = true end end
+        end
+        for _, c in ipairs(all) do
+            if not mine or c[1] == realm then
+                local key = c[1] .. c[2]
+                local from = DB.histT[key] or 0
+                local last = from
+                for id, q, pr, t, src in c[3]:gmatch("i:(%d+)[^,\n]*,%d+,(%d+),([%d%.]+),[^,\n]*,[^,\n]*,(%d+),(%a+)") do
+                    t = tonumber(t)
+                    if src == "Auction" and t > from then
+                        DB.hist[#DB.hist + 1] = { t, c[2] == "Sales", tonumber(id), tonumber(q), R(tonumber(q) * tonumber(pr)) }
+                        last, n = math.max(last, t), n + 1
+                    end
+                end
+                DB.histT[key] = last
+            end
+        end
+        B.ImportRec(db); B.ImportDez(db)
+        if n > 0 then Log("bilan : " .. n .. " opérations reprises de TSM"); Chat("Bilan : " .. n .. " ventes et achats repris de TSM.") end
+    end
+
+    function B.ImportRec(db)   -- recettes apprises que TSM connaît déjà
+        for k, v in pairs(db) do
+            if type(v) == "table" and tostring(k):find("@internalData@crafts$") then
+                for _, c in pairs(v) do
+                    local id = type(c) == "table" and type(c.itemString) == "string" and tonumber(c.itemString:match("^i:(%d+)$"))
+                    if id and not DB.rec[id] and type(c.mats) == "table" then
+                        local m = {}
+                        for a, q in pairs(c.mats) do local i = tonumber(tostring(a):match("^i:(%d+)")); if i and tonumber(q) then m[#m + 1] = i; m[#m + 1] = tonumber(q) end end
+                        if #m > 0 then DB.rec[id] = { c.name, tonumber(c.numResult) or 1, m } end
+                    end
+                end
+            end
+        end
+    end
+    function B.ImportDez(db)   -- dez faits avec TSM avant que l'addon les note
+        local all = db["g@ @internalData@destroyingHistory"]
+        local l = type(all) == "table" and all[13262]
+        if type(l) ~= "table" then return end
+        local from, new, seen, buys = DB.histT.dez or 0, {}, {}, {}
+        for _, x in ipairs(DB.deBuys) do if x.dt then seen[x.id] = seen[x.id] or {}; table.insert(seen[x.id], x.dt) end end
+        for _, x in ipairs(DB.hist) do if not x[2] then buys[x[3]] = buys[x[3]] or {}; table.insert(buys[x[3]], { x[1], x[5] / x[4], x[4] }) end end
+        for _, x in ipairs(DB.deBuys) do   -- achats déjà rattachés à un dez
+            for _, y in ipairs(x.price and buys[x.id] or {}) do if y[3] > 0 and math.abs(y[2] - x.price) <= 1 then y[3] = y[3] - 1; break end end
+        end
+        for _, x in pairs(l) do
+            local id, t = type(x) == "table" and tonumber(tostring(x.item):match("^i:(%d+)")), type(x) == "table" and tonumber(x.time)
+            if id and t and t > from and type(x.result) == "table" then
+                local dup
+                for _, y in ipairs(seen[id] or {}) do if math.abs(y - t) < 10 then dup = true end end
+                if not dup then new[#new + 1] = { id = id, t = t, r = x.result } end
+                DB.histT.dez = math.max(DB.histT.dez or 0, t)
+            end
+        end
+        table.sort(new, function(a, b) return a.t < b.t end)
+        for i, x in ipairs(new) do
+            local got, q = {}, 2
+            for a, n in pairs(x.r) do
+                local m = tonumber(tostring(a):match("^i:(%d+)"))
+                if m and tonumber(n) then got[#got + 1] = { m, tonumber(n) }; q = m == 20725 and 4 or (({ [10978] = 1, [11084] = 1, [11138] = 1, [11139] = 1, [11177] = 1, [11178] = 1, [14343] = 1, [14344] = 1 })[m] and math.max(q, 3) or q) end
+            end
+            local e = { t = x.t, id = x.id, link = select(2, C_Item.GetItemInfo(x.id)), q = q, dt = x.t, got = got, val = BL.Value(got), tsm = true }
+            for _, y in ipairs(buys[x.id] or {}) do if y[3] > 0 and y[1] <= x.t then y[3] = y[3] - 1; e.t, e.price = y[1], R(y[2]); break end end
+            if #DB.deBuys < 2000 then table.insert(DB.deBuys, i, e) end
+        end
+        if #new > 0 then Chat("Bilan : " .. #new .. " désenchantements repris de TSM.") end
+    end
+
+    -----------------------------------------------------------------
+    -- Toutes les opérations : { k = "v" | "a" | "d", c = famille, t, id, n, v, ... }
+    -----------------------------------------------------------------
+    function B.All()
+        local buys = J().buys
+        local sig = table.concat({ #DB.sales, #DB.deBuys, #buys, #DB.hist, B.ver or 0 }, ":")
+        for i = #DB.deBuys, math.max(1, #DB.deBuys - 60), -1 do sig = sig .. (DB.deBuys[i].dt and "d" or "-") end
+        if sig == B.sig then return B.ops end
+        B.sig = sig
+        local out, j, known, dezid, own = {}, J(), J().known, {}, {}
+        for _, x in ipairs(DB.deBuys) do dezid[x.id] = true end
+        local function Kind(id, buy)
+            if BL.mat[id] or buy and dezid[id] then return "dez" end
+            return id and (RAW[id] and "compo" or (j.prod[id] or DB.rec[id] or known[id]) and "craft") or "autre"
+        end
+        local function Mine(sell, id, unit, n, t) local k = (sell and "v" or "a") .. id; own[k] = own[k] or {}; table.insert(own[k], { unit, n, t, n }) end
+        for _, x in ipairs(DB.sales) do
+            out[#out + 1] = { k = "v", c = Kind(x.id), t = x.t, id = x.id, name = not x.id and x.name or nil, n = x.n, v = x.net, ref = x, from = DB.sales }
+            if x.id then Mine(true, x.id, x.net / x.n, x.n, x.t) end
+        end
+        local sum, cnt = {}, {}
+        local function Cost(id, v, n) sum[id] = (sum[id] or 0) + v; cnt[id] = (cnt[id] or 0) + n end
+        for _, x in ipairs(DB.deBuys) do
+            local nm = BL.Name(x.link)
+            nm = nm ~= "" and nm or nil
+            if x.price then
+                out[#out + 1] = { k = "a", c = "dez", t = x.t, id = x.id, name = nm, q = x.q, n = 1, v = x.price, ref = x }
+                Mine(false, x.id, x.price, 1, x.t); Cost(x.id, x.price, 1)
+            end
+            if x.dt then
+                local g, top = nil, -1
+                for _, y in ipairs(x.got or {}) do local v = (GetAHPrice(y[1], "sell") or 0) * y[2]; if v > top then g, top = y, v end end
+                out[#out + 1] = { k = "d", c = "dez", t = x.dt, id = x.id, name = nm, q = x.q, n = 1, v = x.val or 0, p = x.price, g = g and g[1], gn = g and g[2], ref = x }
+                if x.price and g and #x.got == 1 then Cost(g[1], x.price, g[2]) end
+            end
+        end
+        local function Left(w, sell, id, unit, n, t)   -- ce que nous n'avons pas déjà noté nous-mêmes ; w = 4 journal, 2 TSM (chacun son décompte)
+            for _, o in ipairs(own[(sell and "v" or "a") .. id] or {}) do
+                if n <= 0 then break end
+                if o[w] > 0 and math.abs(o[1] - unit) <= 1 and math.abs(o[3] - t) < 3 * 86400 then local m = math.min(n, o[w]); n, o[w] = n - m, o[w] - m end
+            end
+            return n
+        end
+        for _, x in ipairs(buys) do
+            local n = Left(4, false, x.id, x.total / x.qty, x.qty, x.t)
+            if n > 0 then
+                out[#out + 1] = { k = "a", c = Kind(x.id, true), t = x.t, id = x.id, n = n, v = x.total * n / x.qty, ref = x, from = buys }
+                Cost(x.id, x.total * n / x.qty, n); Mine(false, x.id, x.total / x.qty, n, x.t)
+            end
+        end
+        for _, x in ipairs(DB.hist) do
+            local t, sell, id, n, v = x[1], x[2], x[3], x[4], x[5]
+            local m = Left(2, sell, id, v / n, n, t)
+            if m > 0 then
+                out[#out + 1] = { k = sell and "v" or "a", c = Kind(id, not sell), t = t, id = id, n = m, v = R(v * m / n), tsm = true }
+                if not sell then Cost(id, v * m / n, m) end
+            end
+        end
+        for i, o in ipairs(out) do o.o = i end
+        table.sort(out, function(a, b) if a.t ~= b.t then return a.t > b.t end return a.o > b.o end)
+        B.cost = {}
+        local sold, got = {}, {}
+        for _, o in ipairs(out) do
+            if o.k == "v" and o.id then sold[o.id] = (sold[o.id] or 0) + o.n elseif o.k == "a" then got[o.id] = (got[o.id] or 0) + o.n end
+        end
+        for _, o in ipairs(out) do   -- composant surtout revendu : à part, pour ne pas fausser les crafts
+            if o.c == "craft" and not j.prod[o.id] and not DB.rec[o.id] and (sold[o.id] or 0) * 2 >= (got[o.id] or 0) and sold[o.id] then o.c = "compo" end
+        end
+        for id, v in pairs(sum) do if cnt[id] * 4 >= (sold[id] or 0) then B.cost[id] = v / cnt[id] end end   -- trop peu d'achats connus : pas de coût moyen
+        B.Products(out, sum, cnt)
+        for id, p in pairs(B.prod) do if p.u then B.cost[id] = p.cu end end
+        B.ops = out
+        return out
+    end
+    -----------------------------------------------------------------
+    -- Objets fabriqués : combien, avec quels composants, payés combien
+    -----------------------------------------------------------------
+    function B.Products(ops, sum, cnt)
+        local j, P, first = J(), {}, {}
+        B.prod = P
+        for _, c in ipairs(j.crafts) do first[c.out] = math.min(first[c.out] or math.huge, c.t) end
+        for id, p in pairs(j.prod) do P[id] = { id = id, name = p.name, noted = p.units or 0, sl = {}, bn = 0, bv = 0, sn = 0, before = 0, fb = (p.units or 0) > 0 and p.cost / p.units } end
+        for _, o in ipairs(ops) do   -- de la plus récente à la plus ancienne
+            local id = o.id
+            if id and o.k ~= "d" and not RAW[id] and (P[id] or DB.rec[id]) then
+                local p = P[id]
+                if not p then p = { id = id, name = DB.rec[id][1], noted = 0, sl = {}, bn = 0, bv = 0, sn = 0, before = 0 }; P[id] = p end
+                if o.k == "v" then p.sl[#p.sl + 1] = o; p.sn = p.sn + o.n; if o.t < (first[id] or math.huge) then p.before = p.before + o.n end
+                else p.bn, p.bv = p.bn + o.n, p.bv + o.v end
+            end
+        end
+        local use = {}
+        for id, p in pairs(P) do
+            p.made = math.max(0, p.before - p.bn) + math.max(p.noted, p.sn - p.before)
+            if p.bn > 0 and p.noted == 0 then p.made = math.max(0, p.sn - p.bn) end
+            p.rec = DB.rec[id]
+            if p.made <= 0 or not (p.rec or p.fb) then P[id] = nil
+            elseif p.rec then for i = 1, #p.rec[3], 2 do local m = p.rec[3][i]; use[m] = (use[m] or 0) + p.rec[3][i + 1] * p.made / p.rec[2] end end
+        end
+        for _, p in pairs(P) do
+            if p.rec then
+                p.m, p.u = {}, 0
+                for i = 1, #p.rec[3], 2 do
+                    local id, q = p.rec[3][i], p.rec[3][i + 1]
+                    local now, _, ah, ven = GetReagentPrice(id)
+                    local u, src
+                    if ven and (not ah or ven <= ah) then u, src = ven, "prix marchand"
+                    elseif (cnt[id] or 0) > 0 then
+                        local cov = BL.mat[id] and 1 or math.min(1, cnt[id] / use[id])
+                        u, src = sum[id] / cnt[id] * cov, BL.mat[id] and id ~= 20725 and "payé via tes dez" or cov < 1 and "en partie trouvés" or "payé à l'HV"
+                    else u, src = now or 0, now and "estimé, prix actuel" or "prix inconnu" end
+                    p.m[#p.m + 1] = { id, q, u, src }
+                    p.u = p.u + q * u / p.rec[2]
+                end
+                table.sort(p.m, function(a, b) local x, y = a[2] * a[3], b[2] * b[3]; if x ~= y then return x > y end return a[1] < b[1] end)
+            else p.u = p.fb end
+            local sh = p.sn > 0 and math.min(p.sn, p.bn) / p.sn or 0   -- part revendue sans l'avoir fabriquée
+            p.cu = p.u * (1 - sh) + (p.bn > 0 and p.bv / p.bn or 0) * sh
+        end
+    end
+    function B.Age(id)   -- jours depuis le dernier prix vu (Auctionator)
+        local A = DB.source ~= "TSM" and Auctionator and Auctionator.API and Auctionator.API.v1
+        if not (A and A.GetAuctionAgeByItemID) then return 0 end
+        local ok, v = pcall(A.GetAuctionAgeByItemID, ADDON, id)
+        return ok and tonumber(v) or 0
+    end
+    function B.Crafts()   -- lignes de la page : ventes de la période, marge aux prix du jour, conseil
+        local from, out = B.From(), {}
+        for id, p in pairs(B.prod or {}) do
+            if not DB.bilOff[id] then
+                local n, v = 0, 0
+                for _, o in ipairs(p.sl) do if o.t >= from then n, v = n + o.n, v + o.v end end
+                if n > 0 or not B.per then
+                    local x = { p = p, id = id, name = C_Item.GetItemInfo(id) and B.Name(id) or p.name or B.Name(id), n = n, s = v, u = p.cu, pm = n > 0 and v / n or nil, g = n > 0 and v - n * p.cu or nil }
+                    local now, c = GetAHPrice(id, "sell"), p.rec and 0
+                    x.age = B.Age(id)
+                    for i = 1, p.rec and #p.rec[3] or 0, 2 do
+                        local pr, src = GetReagentPrice(p.rec[3][i])
+                        if src ~= "Marchand" then x.age = math.max(x.age, B.Age(p.rec[3][i])) end
+                        c = pr and c and c + pr * p.rec[3][i + 1] / p.rec[2] or nil
+                    end
+                    if now and c and c > 0 then x.now, x.c, x.m = now, c, now * (1 - AHCut()) - c; x.r = x.m / c end
+                    if not x.m then x.adv, x.col = "Pas de prix", { 0.24, 0.26, 0.29 }
+                    elseif x.age > 3 then x.adv, x.col = "À rescanner", { 0.24, 0.26, 0.29 }
+                    elseif x.r >= 0.1 then x.adv, x.col, x.a = "À refaire", { 0.11, 0.33, 0.20 }, x.r
+                    elseif x.r >= 0 then x.adv, x.col, x.a = "Marge faible", { 0.36, 0.26, 0.09 }, x.r
+                    else x.adv, x.col, x.a = "À éviter", { 0.38, 0.14, 0.16 }, x.r end
+                    out[#out + 1] = x
+                end
+            end
+        end
+        local k, up = B.csort or "g", B.cup
+        table.sort(out, function(a, b)
+            local x, y = a[k], b[k]
+            if x == nil or y == nil then if (x == nil) ~= (y == nil) then return y == nil end
+            elseif x ~= y then if up then return x < y else return x > y end end
+            if a.s ~= b.s then return a.s > b.s end
+            return a.id < b.id
+        end)
+        return out
+    end
+    function B.From()   -- début de la période
+        return B.per and BL.Day0(time()) - 43200 - (B.per - 1) * 86400 or 0
+    end
+    function B.Off(o) return o.id and DB.bilOff[o.id] or o.g and DB.bilOff[o.g] or false end
+    function B.Load()
+        local from, T = B.From(), { g = 0, o = 0, nv = 0, na = 0, k = {} }
+        for _, c in ipairs(ACT) do T.k[c[1]] = { 0, 0 } end
+        B.cur = {}
+        local topV, topA, gain, first = {}, {}, {}, nil
+        for _, o in ipairs(B.All()) do
+            if o.t >= from and not B.Off(o) then
+                B.cur[#B.cur + 1] = o
+                if o.k ~= "d" then
+                    first = o.t
+                    local key = o.id or o.name
+                    if o.k == "v" then
+                        T.g, T.nv, T.k[o.c][1] = T.g + o.v, T.nv + 1, T.k[o.c][1] + o.v
+                        topV[key] = (topV[key] or 0) + o.v
+                        if o.id and B.cost[o.id] then gain[key] = (gain[key] or 0) + o.v - B.cost[o.id] * o.n end
+                    else
+                        T.o, T.na, T.k[o.c][2] = T.o + o.v, T.na + 1, T.k[o.c][2] + o.v
+                        topA[key] = (topA[key] or 0) + o.v
+                    end
+                end
+            end
+        end
+        local function Best(t) local k, v; for a, b in pairs(t) do if not v or b > v then k, v = a, b end end return k and (type(k) == "number" and B.Name(k) or k) or "aucun", v end
+        T.bv, T.ba = Best(topV), Best(topA)
+        local n, v = Best(gain); T.bg = v and v > 0 and n or "aucun"
+        T.first = first or time()
+        T.days = B.per or math.max(1, math.floor((BL.Day0(time()) - BL.Day0(T.first)) / 86400 + 0.5) + 1)
+        local w = 0
+        for _, c in pairs(DB.owned) do if time() - (c.t or 0) < 48 * 3600 then for _, x in ipairs(c.l or {}) do w = w + x.n * x.u * (1 - AHCut()) end end end
+        local ok, bags = pcall(Hooks.Sell.Bags)
+        for _, x in ipairs(ok and bags or {}) do w = w + (x.net or 0) end
+        T.w = R(w)
+        B.T = T
+    end
+
+    -----------------------------------------------------------------
+    -- Page « Vue d'ensemble »
+    -----------------------------------------------------------------
+    function B.Cards(k)   -- k de 0 à 1 : les chiffres montent à l'ouverture
+        local T = B.T
+        local d = T.g - T.o
+        for i, v in ipairs({ T.g, T.o, d }) do
+            local c = bv.cards[i]
+            c.v:SetText(i == 3 and BL.Sg(R(v * k)) or Money(R(v * k)))
+            c.f[1]:SetText(i == 3 and BL.Sg(R(v / T.days)) or Money(R(v / T.days)))
+        end
+        bv.cards[1].f[2]:SetText(T.bv); bv.cards[1].f[3]:SetText(tostring(T.nv))
+        bv.cards[2].f[2]:SetText(T.ba); bv.cards[2].f[3]:SetText(tostring(T.na))
+        bv.cards[3].f[2]:SetText(T.bg); bv.cards[3].f[3]:SetText(Money(T.w))
+    end
+    function B.Curve()   -- B.pts : { label, encaissé, dépensé, total cumulé }
+        local out, one = {}, B.per == 1
+        local d0 = BL.Day0(B.per and time() - (B.per - 1) * 86400 or B.T.first) - 43200
+        local step, n = one and 3600 or 86400, one and tonumber(date("%H")) + 1 or B.T.days
+        for i = 1, n do out[i] = { one and (i - 1) .. " h" or date("%d/%m", d0 + (i - 1) * 86400 + 43200), 0, 0, 0 } end
+        for _, o in ipairs(B.cur) do
+            if o.k ~= "d" then
+                local i = one and tonumber(date("%H", o.t)) + 1 or math.floor((BL.Day0(o.t) - 43200 - d0) / 86400 + 0.5) + 1
+                local p = out[math.max(1, math.min(n, i))]
+                if o.k == "v" then p[2] = p[2] + o.v else p[3] = p[3] + o.v end
+            end
+        end
+        local c = 0
+        for _, p in ipairs(out) do c = c + p[2] - p[3]; p[4] = c end
+        B.pts = out
+        return out
+    end
+    function B.Cap(p)
+        if p then bv.cap:SetText("|cffffffff" .. p[1] .. "|r   |cffffffff" .. Money(R(p[2])) .. "|r" .. Grey(" encaissés, ") .. "|cffffffff" .. Money(R(p[3])) .. "|r" .. Grey(" dépensés, total ") .. BL.Sg(R(p[4])))
+        else bv.cap:SetText("Ton bénéfice " .. (B.per == 1 and "heure par heure" or "jour après jour") .. " : " .. BL.Sg(R(B.T.g - B.T.o))) end
+    end
+    function B.PaintVue()
+        if not Hooks.AnimOn("bilhead") then B.Cards(1) end
+        local g, pts = bv.graph, B.Curve()
+        local W, H, n = (Hooks.Num(g:GetWidth()) or 890) - 36, (Hooks.Num(g:GetHeight()) or 160) - 56, #pts
+        local hi, lo = 1, 0
+        for _, p in ipairs(pts) do hi, lo = math.max(hi, p[4]), math.min(lo, p[4]) end
+        local function Y(v) return 22 + H * (v - lo) / (hi - lo) end
+        local function At(x) local a = x * n; local i = math.floor(a); local u, v = i < 1 and 0 or pts[math.min(n, i)][4], pts[math.min(n, i + 1)][4]; return u + (v - u) * (a - i) end
+        local z, bad, N = Y(0), pts[n][4] < 0, math.floor(W / 4)
+        local col = bad and { 0.97, 0.44, 0.44 } or { 0.29, 0.87, 0.50 }
+        for i = 1, math.max(N, #B.strips) do
+            local t = B.strips[i]
+            if i <= N then
+                if not t then t = g:CreateTexture(nil, "ARTWORK"); t:SetTexture(FLAT); B.strips[i] = t end
+                local y = z + (Y(At((i - 0.5) / N)) - z) * B.k
+                t:ClearAllPoints(); t:SetPoint("BOTTOMLEFT", 18 + (i - 1) * 4, math.min(y, z)); t:SetSize(4, math.max(0.5, math.abs(y - z))); PaintTex(t, col[1], col[2], col[3], 0.20); t:Show()
+            elseif t then t:Hide() end
+        end
+        for i = 1, math.max(n, #B.lines) do
+            local l = B.lines[i]
+            if i <= n then
+                if not l and g.CreateLine then l = g:CreateLine(nil, "ARTWORK", nil, 2); B.lines[i] = l; if l then l:SetThickness(2) end end
+                if l then
+                    local a, b = i == 1 and 0 or pts[i - 1][4], pts[i][4]
+                    l:SetStartPoint("BOTTOMLEFT", g, 18 + W * (i - 1) / n, z + (Y(a) - z) * B.k); l:SetEndPoint("BOTTOMLEFT", g, 18 + W * i / n, z + (Y(b) - z) * B.k)
+                    l:SetColorTexture(col[1], col[2], col[3], 1); l:Show()
+                end
+            elseif l then l:Hide() end
+        end
+        bv.zero:ClearAllPoints(); bv.zero:SetPoint("BOTTOMLEFT", 18, z); bv.zero:SetPoint("BOTTOMRIGHT", -18, z)
+        bv.xl:SetText(pts[1][1]); bv.xr:SetText(n > 1 and pts[n][1] or "")
+        if not B.hover then B.Cap() end
+        for i, c in ipairs(ACT) do
+            local r, v = B.act[i], B.T.k[c[1]]
+            r.f[1]:SetText(Money(R(v[2]))); r.f[2]:SetText(Money(R(v[1]))); r.f[3]:SetText(BL.Sg(R(v[1] - v[2])))
+        end
+    end
+    function B.Go()
+        if not B.T then return end
+        if B.page == "vue" then
+            Hooks.Anim("bilhead", 0.7, B.Cards)
+            Hooks.Anim("bil", 0.6, function(q) B.k = q; if B.page == "vue" and bv.vue:IsShown() then B.PaintVue() end end)
+        elseif B.page == "dez" then BL.Go() end
+    end
+
+    -----------------------------------------------------------------
+    -- Pages « Par objet » et « Historique »
+    -----------------------------------------------------------------
+    local COLO = { { "g", 18, 92, "GAIN" }, { "pm", 124, 84, "PRIX MOYEN" }, { "s", 222, 140, "VENDU" }, { "u", 376, 84, "COÛT MOYEN" }, { "b", 474, 60, "ACHETÉ" } }
+    local function Hit(name) return B.q == "" or (Hooks.Norm and Hooks.Norm(name) or name:lower()):find(Hooks.Norm and Hooks.Norm(B.q) or B.q:lower(), 1, true) end
+    function B.Objects()
+        local by, out, off, dz = {}, {}, B.kind.obj == "off", {}
+        for _, o in ipairs(off and B.All() or B.cur) do
+            if o.k == "d" then dz[o.id] = (dz[o.id] or 0) + 1 end
+            if o.k ~= "d" and (not off or o.id and DB.bilOff[o.id]) and (off or not B.kind.obj or o.c == B.kind.obj) then
+                local key = o.id or o.name
+                local x = by[key]
+                if not x then x = { id = o.id, name = o.id and B.Name(o.id) or o.name, q = o.q, bn = 0, bv = 0, sn = 0, sv = 0 }; by[key] = x; if Hit(x.name) then out[#out + 1] = x end end
+                x.q = x.q or o.q
+                if o.k == "a" then x.bn, x.bv = x.bn + o.n, x.bv + o.v else x.sn, x.sv = x.sn + o.n, x.sv + o.v end
+            end
+        end
+        for _, x in ipairs(out) do
+            x.u, x.dz = x.id and B.cost[x.id], x.id and dz[x.id]
+            x.g = x.sn > 0 and x.u and x.sv - x.u * x.sn or nil
+            x.pm = x.sn > 0 and x.sv / x.sn or nil
+            x.s, x.b = x.sv, x.bn
+        end
+        local k, up = B.sort, B.up
+        table.sort(out, function(a, b)
+            local x, y = a[k], b[k]
+            if x == nil or y == nil then if (x == nil) ~= (y == nil) then return y == nil end
+            elseif x ~= y then if up then return x < y else return x > y end end
+            if a.sv ~= b.sv then return a.sv > b.sv end
+            return a.name < b.name
+        end)
+        return out
+    end
+    function B.History()   -- une ligne de titre par jour, puis les opérations du jour
+        local out, day, head, k = {}, nil, nil, B.kind.his
+        local today, yest = date("%d/%m/%Y"), date("%d/%m/%Y", time() - 86400)
+        for _, o in ipairs(B.cur) do
+            if not k or o.k == k then
+                local name = o.name or o.id and B.Name(o.id) or "?"
+                if Hit(name) or o.g and Hit(B.Name(o.g)) then
+                    local d = date("%d/%m/%Y", o.t)
+                    if d ~= day then day = d; head = { head = d == today and "Aujourd'hui" or d == yest and "Hier" or date("%d/%m/%Y", o.t), sum = 0, n = 0 }; out[#out + 1] = head end
+                    head.n = head.n + 1
+                    if o.k == "v" then head.sum = head.sum + o.v elseif o.k == "a" then head.sum = head.sum - o.v end
+                    o.nm = name; out[#out + 1] = o
+                end
+            end
+        end
+        return out
+    end
+    function B.Row(i)
+        local r = B.rows[i]
+        if r then return r end
+        r = CreateFrame("Button", nil, bv.list); B.rows[i] = r
+        r:SetHeight(ROWH); r:SetPoint("TOPLEFT", 0, -(i - 1) * ROWH); r:SetPoint("TOPRIGHT", 0, -(i - 1) * ROWH)
+        r:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+        r.bg = r:CreateTexture(nil, "BACKGROUND"); r.bg:SetAllPoints()
+        r.hl = r:CreateTexture(nil, "BACKGROUND", nil, 1); r.hl:SetAllPoints(); r.hl:SetColorTexture(1, 1, 1, 0.05); r.hl:Hide()
+        r.tag = r:CreateTexture(nil, "ARTWORK"); r.tag:SetSize(52, 18); r.tag:SetPoint("LEFT", 13, 0)
+        r.tagT = Label(r, 11, C.text, "CENTER"); r.tagT:SetPoint("CENTER", r.tag)
+        r.icon = r:CreateTexture(nil, "ARTWORK"); r.icon:SetSize(21, 21); r.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        r.name = Label(r, 13, C.text, "LEFT"); r.name:SetWordWrap(false)
+        r.f = {}
+        for _, c in ipairs(COLO) do local f = Label(r, 13, C.text, "RIGHT"); f:SetPoint("RIGHT", -c[2], 0); f:SetWidth(c[3]); f:SetWordWrap(false); r.f[c[1]] = f end
+        r.hour = Label(r, 12, C.muted, "RIGHT"); r.hour:SetPoint("RIGHT", -150, 0)
+        r.amt = Label(r, 13, C.text, "RIGHT"); r.amt:SetPoint("RIGHT", -18, 0)
+        r:SetScript("OnEnter", function(self) if self.o and not self.o.head then self.hl:Show(); B.Tip(self) end end)
+        r:SetScript("OnLeave", function(self) self.hl:Hide(); EtchebestCookMasterTip:Hide() end)
+        r:SetScript("OnClick", function(self, btn)
+            local o = self.o
+            if not o or o.head then return end
+            if btn == "RightButton" then
+                if IsShiftKeyDown() and o.from then   -- retire une ligne notée par l'addon
+                    for i, x in ipairs(o.from) do if x == o.ref then table.remove(o.from, i); break end end
+                elseif o.id then DB.bilOff[o.id] = not DB.bilOff[o.id] and true or nil end
+                B.ver = (B.ver or 0) + 1
+                EtchebestCookMasterTip:Hide(); B.Refresh()
+            elseif B.page == "obj" and B.kind.obj ~= "off" then   -- tout l'historique de cet objet
+                B.kind.his = nil; B.Page("his"); bv.eb:SetText(o.name)
+            end
+        end)
+        return r
+    end
+    function B.Tip(r)
+        local o, T = r.o, EtchebestCookMasterTip
+        local name = o.nm or o.name or "?"
+        T:SetOwner(r, "ANCHOR_BOTTOMRIGHT"); T:AddLine("|c" .. (QC[o.q] or "ffffffff") .. name .. "|r")
+        if B.page == "obj" then
+            local n = 0
+            for _, x in ipairs(B.All()) do
+                if n < 7 and (o.id and (x.id == o.id or x.g == o.id) or not o.id and x.name == o.name) then
+                    n = n + 1
+                    T:AddDoubleLine(date("%d/%m %H:%M", x.t) .. "   " .. (x.k == "v" and "|cff4ade80Vendu " .. x.n .. "|r" or x.k == "a" and "|cffffffffAcheté " .. x.n .. "|r" or "|cffffb35cReçu " .. (x.g == o.id and x.gn or 0) .. " en dez|r"),
+                        x.k == "d" and (x.p and "payé " .. Money(x.p) or "objet trouvé") or Money(R(x.v)), 0.6, 0.62, 0.66, 1, 1, 1)
+                end
+            end
+            if not o.u and o.sn > 0 then T:AddLine("Coût inconnu : objet trouvé, ou trop peu d'achats connus par rapport aux ventes. Le gain n'est pas calculé.", 1, 0.7, 0.36, true) end
+            T:AddLine(B.kind.obj == "off" and "Clic droit : compter à nouveau cet objet." or "Clic : tout son historique   ·   Clic droit : ne pas compter cet objet", 0.55, 0.57, 0.61, true)
+        else
+            if o.k == "d" then
+                for _, g in ipairs(o.ref.got or {}) do T:AddLine(g[2] .. " × " .. B.Name(g[1]), 1, 1, 1) end
+                T:AddDoubleLine("Payé", o.p and Money(o.p) or "objet trouvé", 0.7, 0.7, 0.7, 1, 1, 1); T:AddDoubleLine("Valeur des compos ce jour-là", Money(o.v), 0.7, 0.7, 0.7, 1, 1, 1)
+            elseif o.n > 1 then T:AddDoubleLine("L'unité", Money(R(o.v / o.n)), 0.7, 0.7, 0.7, 1, 1, 1) end
+            if o.tsm then T:AddLine("Repris de l'historique de TSM.", 0.7, 0.7, 0.7) end
+            T:AddLine("Clic droit : ne pas compter cet objet" .. (o.from and "   ·   Maj + clic droit : retirer cette ligne" or ""), 0.55, 0.57, 0.61, true)
+        end
+        T:Show()
+    end
+    function B.PaintList()
+        local obj = B.page == "obj"
+        local nOff = 0
+        for _ in pairs(DB.bilOff) do nOff = nOff + 1 end
+        if nOff == 0 and B.kind.obj == "off" then B.kind.obj = nil end
+        local prev
+        for i, b in ipairs(bv.kb) do
+            local c = (obj and { { nil, "Tous", 54 }, { "dez", "Dez", 48 }, { "craft", "Crafts", 60 }, { "compo", "Composants", 88 }, { "autre", "Autres", 60 }, { "off", "Non comptés (" .. nOff .. ")", 118 } } or { { nil, "Tout", 54 }, { "v", "Ventes", 62 }, { "a", "Achats", 62 }, { "d", "Dez", 48 } })[i]
+            b:SetShown(c and (c[1] ~= "off" or nOff > 0) and true or false)
+            if c then b.k = c[1]; b:SetWidth(c[3]); b.text:SetText(c[2]); b:SetActive(B.kind[B.page] == c[1]) end
+        end
+        local list = obj and B.Objects() or B.History()
+        bv.hr:SetShown(obj); bv.lines:SetShown(obj)
+        for k, h in pairs(bv.hd) do h.fs:SetTextColor(unpack(B.sort == k and C.accent or C.chalk)) end
+        bv.list:SetPoint("TOPLEFT", 0, obj and -66 or -42)
+        bv.note:SetText(obj and "Gain : prix de vente moins coût moyen, sur ce qui est vendu. Pour une compo, le coût est le prix des objets désenchantés pour l'avoir."
+            or "Dez : valeur des compos reçues moins le prix payé. Total du jour : encaissé moins dépensé.")
+        local fit = math.max(1, math.floor((Hooks.Num(bv.list:GetHeight()) or 340) / ROWH))
+        B.maxTop = math.max(0, #list - fit); B.top = math.max(0, math.min(B.maxTop, B.top))
+        for i = 1, math.max(fit, #B.rows) do
+            local o = i <= fit and list[B.top + i]
+            if o then
+                local r = B.Row(i)
+                r.o = o
+                for _, f in pairs(r.f) do f:SetShown(obj) end
+                local op = not obj and not o.head
+                r.tag:SetShown(op); r.tagT:SetShown(op); r.hour:SetShown(op); r.amt:SetShown(not obj); r.icon:SetShown(not o.head)
+                r.name:ClearAllPoints()
+                if o.head then
+                    r.bg:SetColorTexture(1, 1, 1, 0.07)
+                    r.name:SetPoint("LEFT", 13, 0); r.name:SetPoint("RIGHT", -160, 0); r.name:SetText("|cffc4c9d1" .. o.head .. "|r")
+                    r.amt:SetText(B.kind.his == "d" and Grey(o.n .. " dez") or BL.Sg(R(o.sum)))
+                else
+                    r.bg:SetColorTexture(1, 1, 1, (B.top + i) % 2 == 0 and 0.03 or 0)
+                    local id = not obj and o.k == "d" and o.g or o.id
+                    r.icon:SetTexture(id and select(5, C_Item.GetItemInfoInstant(id)) or 134400)
+                    local q = o.q or o.id and select(3, C_Item.GetItemInfo(o.id))
+                    local nm = "|c" .. (QC[q] or "ffffffff") .. (o.nm or o.name or "?") .. "|r"
+                    if obj then
+                        r.icon:SetPoint("LEFT", 13, 0); r.name:SetPoint("LEFT", 47, 0); r.name:SetPoint("RIGHT", -545, 0); r.name:SetText(nm)
+                        r.f.b:SetText(o.bn > 0 and tostring(o.bn) or Grey("—")); r.f.u:SetText(o.u and Money(R(o.u)) or Grey("inconnu"))
+                        r.f.s:SetText(o.sn > 0 and o.sn .. Grey(" pour ") .. Money(R(o.sv)) or Grey(o.dz and "dez " .. o.dz .. " fois" or "pas encore")); r.f.pm:SetText(o.pm and Money(R(o.pm)) or Grey("—"))
+                        r.f.g:SetText(o.g and BL.Sg(R(o.g)) or Grey("—"))
+                    else
+                        local c = o.k == "v" and { 0.11, 0.33, 0.20 } or o.k == "a" and { 0.24, 0.26, 0.29 } or { 0.38, 0.24, 0.11 }
+                        r.tag:SetColorTexture(c[1], c[2], c[3], 1); r.tagT:SetText(o.k == "v" and "|cff8ff0b0Vente|r" or o.k == "a" and "Achat" or "|cffffc58fDez|r")
+                        r.icon:SetPoint("LEFT", 76, 0); r.name:SetPoint("LEFT", 108, 0); r.name:SetPoint("RIGHT", -200, 0)
+                        r.name:SetText(nm .. (o.n > 1 and "  " .. Grey("× " .. o.n) or "") .. (o.k == "d" and o.g and "  " .. Grey("a donné " .. (o.gn or 1) .. " " .. B.Name(o.g)) or ""))
+                        r.hour:SetText(date("%H:%M", o.t))
+                        r.amt:SetText(o.k == "v" and BL.Sg(R(o.v)) or o.k == "a" and "-" .. Money(R(o.v)) or o.p and BL.Sg(R(o.v - o.p)) or Money(o.v))
+                    end
+                end
+                r:Show()
+            elseif B.rows[i] then B.rows[i]:Hide(); B.rows[i].o = nil end
+        end
+        bv.none:SetShown(#list == 0)
+        bv.none:SetText(B.q ~= "" and "Aucun objet ne correspond à ta recherche." or "Rien sur cette période.")
+        bv.count:SetText(#list > fit and string.format("%d à %d sur %d", B.top + 1, math.min(#list, B.top + fit), #list) or "")
+    end
+
+    -----------------------------------------------------------------
+    -- Page « Crafts »
+    -----------------------------------------------------------------
+    local CCOL = { { "a", 13, 104, "CONSEIL" }, { "m", 131, 90, "MARGE ACTUELLE" }, { "g", 235, 84, "GAIN" }, { "pm", 333, 74, "PRIX MOYEN" }, { "u", 421, 74, "COÛT RÉEL" }, { "s", 509, 128, "VENDU" } }
+    function B.CRow(i)
+        local r = B.crow[i]
+        if r then return r end
+        r = CreateFrame("Button", nil, bv.clist); B.crow[i] = r
+        r:SetHeight(30); r:SetPoint("TOPLEFT", 0, -(i - 1) * 30); r:SetPoint("TOPRIGHT", 0, -(i - 1) * 30)
+        r:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+        r.bg = r:CreateTexture(nil, "BACKGROUND"); r.bg:SetAllPoints()
+        r.hl = r:CreateTexture(nil, "BACKGROUND", nil, 1); r.hl:SetAllPoints(); r.hl:SetColorTexture(1, 1, 1, 0.05); r.hl:Hide()
+        r.icon = r:CreateTexture(nil, "ARTWORK"); r.icon:SetSize(21, 21); r.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        r.name = Label(r, 13, C.text, "LEFT"); r.name:SetWordWrap(false)
+        r.f = {}
+        for _, c in ipairs(CCOL) do local f = Label(r, 13, C.text, "RIGHT"); f:SetPoint("RIGHT", -c[2], 0); f:SetWidth(c[3]); f:SetWordWrap(false); r.f[c[1]] = f end
+        r.tag = r:CreateTexture(nil, "ARTWORK"); r.tag:SetSize(96, 18); r.tag:SetPoint("RIGHT", -13, 0)
+        r.tagT = Label(r, 11, C.text, "CENTER"); r.tagT:SetPoint("CENTER", r.tag)
+        r.src = Label(r, 11, C.muted, "RIGHT"); r.src:SetPoint("RIGHT", -18, 0)
+        r.bar0 = r:CreateTexture(nil, "ARTWORK"); r.bar0:SetSize(110, 6); r.bar0:SetPoint("RIGHT", -509, 0); r.bar0:SetColorTexture(1, 1, 1, 0.10)
+        r.bar = r:CreateTexture(nil, "ARTWORK", nil, 1); r.bar:SetTexture(FLAT); r.bar:SetHeight(6); r.bar:SetPoint("LEFT", r.bar0, "LEFT")
+        r:SetScript("OnEnter", function(self)
+            local o = self.o
+            if not o or not o.p and not o.mat then return end
+            self.hl:Show()
+            local T = EtchebestCookMasterTip
+            T:SetOwner(self, "ANCHOR_BOTTOMRIGHT")
+            if o.mat then
+                T:AddLine(B.Name(o.mat[1]), 1, 1, 1); T:AddDoubleLine("Coût moyen à l'unité", Money(R(o.mat[3])), 0.7, 0.7, 0.7, 1, 1, 1)
+                local pr = GetReagentPrice(o.mat[1]); T:AddDoubleLine("Prix actuel à l'unité", pr and Money(R(pr)) or "inconnu", 0.7, 0.7, 0.7, 1, 1, 1)
+                if o.mat[4] == "en partie trouvés" then T:AddLine("Ceux que tu n'as pas achetés comptent pour 0.", 0.8, 0.8, 0.8, true) end
+            else
+                T:AddLine(o.name, 1, 1, 1)
+                if o.now then T:AddDoubleLine("Prix actuel à l'HV", Money(R(o.now)), 0.7, 0.7, 0.7, 1, 1, 1); T:AddDoubleLine("Composants aux prix actuels", Money(R(o.c)), 0.7, 0.7, 0.7, 1, 1, 1); T:AddDoubleLine("Marge, commission déduite", BL.Sg(R(o.m)) .. string.format(" (%d %%)", R(o.r * 100)), 0.7, 0.7, 0.7, 1, 1, 1) end
+                if o.age > 3 then T:AddLine("Un des prix a " .. o.age .. " jours : rescanne l'HV avant de décider.", 1, 0.7, 0.36, true) end
+                T:AddLine("Clic : voir les composants   ·   Clic droit : ne pas compter cet objet", 0.55, 0.57, 0.61, true)
+            end
+            T:Show()
+        end)
+        r:SetScript("OnLeave", function(self) self.hl:Hide(); EtchebestCookMasterTip:Hide() end)
+        r:SetScript("OnClick", function(self, btn)
+            local o = self.o
+            if not o or not o.p then return end
+            EtchebestCookMasterTip:Hide()
+            if btn == "RightButton" then DB.bilOff[o.id] = true; B.ver = (B.ver or 0) + 1; B.Refresh() return end
+            B.open = B.open ~= o.id and o.id or nil
+            B.PaintCra()
+        end)
+        return r
+    end
+    function B.Stock(id)   -- sacs, banque et annonces en cours
+        local n = C_Item.GetItemCount and C_Item.GetItemCount(id, true) or 0
+        for _, c in pairs(DB.owned) do if time() - (c.t or 0) < 48 * 3600 then for _, x in ipairs(c.l or {}) do if x.id == id then n = n + x.n end end end end
+        return n
+    end
+    function B.PaintCra()
+        bv.old:SetActive(B.old and true or false)
+        if B.old then frame.RefreshJournal() return end
+        local all = B.Crafts()
+        local T = { n = 0, s = 0, c = 0, k = 0 }
+        local best, worst
+        for _, x in ipairs(all) do
+            if x.n > 0 then
+                T.n, T.s, T.c, T.k = T.n + x.n, T.s + x.s, T.c + x.n * x.u, T.k + 1
+                if not best or x.g > best.g then best = x end
+                if not worst or x.g < worst.g then worst = x end
+            end
+        end
+        local c = bv.ccard
+        c[1].v:SetText(Money(R(T.s))); c[1].f[1]:SetText(tostring(T.n)); c[1].f[2]:SetText(tostring(T.k))
+        c[2].v:SetText(Money(R(T.c))); c[2].f[1]:SetText(T.s > 0 and R(T.c / T.s * 100) .. " % du prix de vente" or "aucun"); c[2].f[2]:SetText("comptés gratuits")
+        c[3].v:SetText(BL.Sg(R(T.s - T.c))); c[3].f[1]:SetText(best and best.g > 0 and best.name or "aucun"); c[3].f[2]:SetText(worst and worst.g < 0 and worst.name or "aucun à perte")
+        for k, h in pairs(bv.chd) do h.fs:SetTextColor(unpack((B.csort or "g") == k and C.accent or C.chalk)) end
+        local list = {}
+        for i, x in ipairs(all) do
+            x.z = i % 2 == 0; list[#list + 1] = x
+            if B.open == x.id then
+                local p = x.p
+                if p.m then
+                    list[#list + 1] = { head = true }
+                    local tot = 0
+                    for _, m in ipairs(p.m) do tot = tot + m[2] * m[3] end
+                    for _, m in ipairs(p.m) do list[#list + 1] = { mat = m, sh = tot > 0 and m[2] * m[3] / tot or 0 } end
+                end
+                local st = B.Stock(x.id)
+                list[#list + 1] = { txt = Grey("Fabriqués : ") .. R(p.made) .. Grey(p.noted > 0 and (p.made - p.noted >= 1 and string.format(", dont %d notés par l'addon et %d retrouvés par tes ventes", R(p.noted), R(p.made - p.noted)) or ", notés par l'addon") or ", retrouvés par tes ventes") .. Grey("     En stock : ") .. st }
+                local a = p.u > 0 and p.u / (1 - AHCut())
+                if a then list[#list + 1] = { txt = Grey("Prix pour ne rien perdre : ") .. Money(R(a)) .. Grey("     Prix conseillé (+" .. (DB.logMargin or 10) .. " %) : ") .. Money(R(a * (1 + (DB.logMargin or 10) / 100))) } end
+            end
+        end
+        local fit = math.max(1, math.floor((Hooks.Num(bv.clist:GetHeight()) or 300) / 30))
+        B.cmax = math.max(0, #list - fit); B.ctop = math.max(0, math.min(B.cmax, B.ctop or 0))
+        for i = 1, math.max(fit, #B.crow) do
+            local o = i <= fit and list[B.ctop + i]
+            if o then
+                local r = B.CRow(i)
+                r.o = o
+                local main, mat = o.p ~= nil, o.mat
+                r.bg:SetColorTexture(main and 1 or 0, main and 1 or 0, main and 1 or 0, main and (B.open == o.id and 0.08 or o.z and 0.03 or 0) or 0.22)
+                r.icon:SetShown(main or mat and true or false); r.tag:SetShown(main); r.tagT:SetShown(main); r.bar0:SetShown(mat and true or false); r.bar:SetShown(mat and true or false); r.src:SetShown(mat or o.head or false)
+                for _, f in pairs(r.f) do f:SetText("") end
+                r.name:ClearAllPoints()
+                if main then
+                    r.icon:SetPoint("LEFT", 13, 0); r.icon:SetTexture(select(5, C_Item.GetItemInfoInstant(o.id)) or 134400)
+                    r.name:SetPoint("LEFT", 47, 0); r.name:SetPoint("RIGHT", -645, 0)
+                    local q = select(3, C_Item.GetItemInfo(o.id)); r.name:SetText("|c" .. (QC[q] or "ffffffff") .. o.name .. "|r")
+                    r.f.s:SetText(o.n > 0 and R(o.n) .. Grey(" pour ") .. Money(R(o.s)) or Grey("rien")); r.f.u:SetText(Money(R(o.u))); r.f.pm:SetText(o.pm and Money(R(o.pm)) or Grey("—"))
+                    r.f.g:SetText(o.g and BL.Sg(R(o.g)) or Grey("—")); r.f.m:SetText(o.m and BL.Sg(R(o.m)) or Grey("—"))
+                    r.tag:SetColorTexture(o.col[1], o.col[2], o.col[3], 1); r.tagT:SetText(o.adv)
+                elseif mat then
+                    r.icon:SetPoint("LEFT", 47, 0); r.icon:SetTexture(select(5, C_Item.GetItemInfoInstant(mat[1])) or 134400)
+                    r.name:SetPoint("LEFT", 79, 0); r.name:SetPoint("RIGHT", -645, 0); r.name:SetText(mat[2] .. Grey(" × ") .. B.Name(mat[1]))
+                    PaintTex(r.bar, C.accent[1], C.accent[2], C.accent[3], 1); r.bar:SetWidth(math.max(1, 110 * o.sh))
+                    local pr = GetReagentPrice(mat[1])
+                    r.f.u:SetText(R(o.sh * 100) .. " %"); r.f.pm:SetText(Money(R(mat[2] * mat[3]))); r.f.g:SetText(pr and Money(R(mat[2] * pr)) or Grey("inconnu")); r.src:SetText(mat[4])
+                elseif o.head then
+                    r.name:SetPoint("LEFT", 47, 0); r.name:SetText(Grey("Composants")); r.f.u:SetText(Grey("Part")); r.f.pm:SetText(Grey("Payé")); r.f.g:SetText(Grey("Actuel")); r.src:SetText("D'où vient le coût")
+                else r.name:SetPoint("LEFT", 47, 0); r.name:SetPoint("RIGHT", -18, 0); r.name:SetText(o.txt) end
+                r:Show()
+            elseif B.crow[i] then B.crow[i]:Hide(); B.crow[i].o = nil end
+        end
+        bv.cnone:SetShown(#all == 0)
+    end
+
+    -----------------------------------------------------------------
+    function B.PaintDez()
+        local T = { n = 0, p = 0, v = 0, w = 0, f = 0, fv = 0 }
+        for _, o in ipairs(B.cur) do
+            if o.k == "d" then
+                if o.p then T.n, T.p, T.v = T.n + 1, T.p + o.p, T.v + o.v; if o.v > o.p then T.w = T.w + 1 end else T.f, T.fv = T.f + 1, T.fv + o.v end
+            end
+        end
+        bv.eq[2].l:SetText("Payé pour " .. T.n .. " objets"); bv.eq[2].v:SetText(Money(T.p)); bv.eq[1].v:SetText(Money(T.v)); bv.eq[3].v:SetText(BL.Sg(T.v - T.p))
+        bv.eq[4].v:SetText(T.w .. " sur " .. T.n)
+        Hooks.RefreshDez()
+        frame.dv.hint:SetText(T.f > 0 and string.format("Plus %d dez d'objets trouvés, non achetés : %s de compos.", T.f, Money(T.fv)) or "Valeur des compos au prix de l'HV le jour du dez, commission déduite.")
+    end
+    function B.Place()
+        local on, pg, dv, jv = DB.tab == "journal", B.page, frame.dv, frame.jv
+        bv.vue:SetShown(on and pg == "vue"); bv.lst:SetShown(on and (pg == "obj" or pg == "his")); bv.dez:SetShown(on and pg == "dez")
+        bv.cra:SetShown(on and pg == "cra" and not B.old); bv.old:SetShown(on and pg == "cra")
+        jv:SetShown(on and pg == "cra" and B.old and true or false); jv:SetPoint("TOPLEFT", 21, -138)
+        if on and pg == "dez" then
+            if dv.view ~= "log" then B.back = dv.view or false; dv.view = "log"; dv.ignView = nil; dv.sf:SetVerticalScroll(0) end
+            dv:SetPoint("TOPLEFT", 21, -143); dv:SetPoint("BOTTOMRIGHT", -21, 13)   -- sa première rangée est vide ici
+        else
+            if B.back ~= nil then dv.view, B.back = B.back or nil, nil end
+            dv:SetPoint("TOPLEFT", 21, -104); dv:SetPoint("BOTTOMRIGHT", -21, 13)
+        end
+        dv:SetShown(DB.tab == "de" or on and pg == "dez")
+    end
+    function B.Show(on)
+        Hooks.AnimEnd("slide")
+        if on then B.Import() end
+        bv:SetShown(on)
+        if B.page == "dez" and not Hooks.IsEnchanter() then B.page = "vue" end
+        B.Place()
+    end
+    function B.Page(p)
+        if p == B.page then return end
+        B.page, B.top = p, 0
+        if B.q ~= "" then B.q = ""; bv.eb:SetText("") end
+        B.Place(); B.Refresh(); B.Go()
+        FadeIn(p == "vue" and bv.vue or p == "cra" and (B.old and frame.jv or bv.cra) or p == "dez" and frame.dv or bv.lst)
+    end
+    function B.Refresh()
+        if not bv or not frame:IsShown() or DB.tab ~= "journal" then return end
+        NormalizeSource()
+        for _, b in ipairs(bv.per) do b:SetActive(b.per == B.per); b:SetShown(not (B.page == "cra" and B.old)) end
+        for _, b in ipairs(bv.pg) do b:SetActive(b.page == B.page); if b.page == "dez" then b:SetShown(Hooks.IsEnchanter()) end end
+        frame.dv.per = B.per
+        B.Load()
+        if B.page == "vue" then B.PaintVue()
+        elseif B.page == "cra" then B.PaintCra()
+        elseif B.page == "dez" then B.PaintDez()
+        else B.PaintList() end
+    end
+    function B.Build()
+        bv = CreateFrame("Frame", nil, frame); frame.bv = bv
+        bv:SetPoint("TOPLEFT", 21, -104); bv:SetPoint("BOTTOMRIGHT", -21, 13); bv:Hide()
+        B.per = 7
+        bv.pg, bv.per = {}, {}
+        for i, c in ipairs(PAGES) do
+            local b = FlatButton(bv, c[3], 24, c[2]); bv.pg[i] = b
+            if i == 1 then b:SetPoint("TOPLEFT", 0, 0) else b:SetPoint("LEFT", bv.pg[i - 1], "RIGHT", 5, 0) end
+            b.page = c[1]
+            b:SetScript("OnClick", function() B.Page(c[1]) end)
+        end
+        for i, c in ipairs({ { "Tout", 50 }, { "30 jours", 68, 30 }, { "7 jours", 62, 7 }, { "Aujourd'hui", 86, 1 } }) do
+            local b = FlatButton(bv, c[2], 24, c[1]); bv.per[i] = b
+            if i == 1 then b:SetPoint("TOPRIGHT", 0, 0) else b:SetPoint("RIGHT", bv.per[i - 1], "LEFT", -5, 0) end
+            b.per = c[3]
+            b:SetScript("OnClick", function() B.per, B.top = c[3], 0; frame.dv.sf:SetVerticalScroll(0); B.Refresh(); B.Go() end)
+        end
+        local function Panel(p, y, h)
+            local f = CreateFrame("Frame", nil, p); f:SetPoint("TOPLEFT", 0, -y); f:SetPoint("TOPRIGHT", 0, -y); if h then f:SetHeight(h) end
+            if ROUND then Hooks.FxPanel(f, 0, 0, 0, 0) end
+            return f
+        end
+        -- vue d'ensemble
+        local p = CreateFrame("Frame", nil, bv); bv.vue = p; p:SetPoint("TOPLEFT", 0, -34); p:SetPoint("BOTTOMRIGHT")
+        bv.cards = {}
+        local L = { { "Encaissé", "Meilleur objet", "Ventes" }, { "Dépensé", "Plus grosse dépense", "Achats" }, { "Bénéfice", "Plus rentable", "Stock à vendre" } }
+        for i = 1, 3 do
+            local f = CreateFrame("Frame", nil, p); f:SetHeight(104); bv.cards[i] = f
+            if ROUND then Hooks.FxPanel(f, 0, 0, 0, 0) end
+            local t = Label(f, 11, C.muted, "LEFT"); t:SetPoint("TOPLEFT", 14, -9); t:SetText(L[i][1])
+            f.v = Label(f, 22, C.text, "LEFT"); f.v:SetPoint("TOPLEFT", 14, -23)
+            f.f = {}
+            for j, x in ipairs({ "Par jour", L[i][2], L[i][3] }) do
+                local a = Label(f, 11, C.muted, "LEFT"); a:SetPoint("TOPLEFT", 14, -37 - j * 16); a:SetText(x)
+                f.f[j] = Label(f, 11, C.text, "RIGHT"); f.f[j]:SetPoint("TOPRIGHT", -14, -37 - j * 16); f.f[j]:SetWidth(155); f.f[j]:SetWordWrap(false)
+            end
+        end
+        local function Fit() local w = ((Hooks.Num(p:GetWidth()) or 909) - 16) / 3; for i, f in ipairs(bv.cards) do f:SetPoint("TOPLEFT", (i - 1) * (w + 8), 0); f:SetWidth(w) end end
+        Fit()
+        local g = Panel(p, 112); bv.graph = g; g:SetPoint("BOTTOMRIGHT", 0, 168)
+        bv.cap = Label(g, 13, C.text, "LEFT"); bv.cap:SetPoint("TOPLEFT", 18, -10)
+        bv.zero = g:CreateTexture(nil, "ARTWORK", nil, 1); bv.zero:SetColorTexture(1, 1, 1, 0.25); bv.zero:SetHeight(1); NoSnap(bv.zero)
+        bv.cur = g:CreateTexture(nil, "OVERLAY"); bv.cur:SetColorTexture(1, 1, 1, 0.5); bv.cur:SetWidth(1); bv.cur:Hide()
+        bv.xl = Label(g, 10, C.muted, "LEFT"); bv.xl:SetPoint("BOTTOMLEFT", 18, 6)
+        bv.xr = Label(g, 10, C.muted, "RIGHT"); bv.xr:SetPoint("BOTTOMRIGHT", -18, 6)
+        g:EnableMouse(true)
+        g:SetScript("OnEnter", function() B.hover = true end)
+        g:SetScript("OnLeave", function() B.hover = nil; bv.cur:Hide(); if B.T then B.Cap() end end)
+        g:SetScript("OnUpdate", function(self)
+            if not B.hover or not B.pts or not GetCursorPosition then return end
+            local x, l = GetCursorPosition(), Hooks.Num(self:GetLeft())
+            local s, W = Hooks.Num(self:GetEffectiveScale()) or 1, (Hooks.Num(self:GetWidth()) or 890) - 36
+            if not (Hooks.Num(x) and l) then return end
+            local n = #B.pts
+            local i = math.max(1, math.min(n, math.ceil((x / s - l - 18) / W * n)))
+            bv.cur:ClearAllPoints(); bv.cur:SetPoint("BOTTOMLEFT", 18 + W * i / n, 22); bv.cur:SetPoint("TOPLEFT", 18 + W * i / n, -32); bv.cur:Show()
+            B.Cap(B.pts[i])
+        end)
+        local t = Panel(p, 0, 144); t:ClearAllPoints(); t:SetPoint("BOTTOMLEFT", 0, 18); t:SetPoint("BOTTOMRIGHT", 0, 18)
+        local nt = Label(p, 10, C.muted, "LEFT"); nt:SetPoint("BOTTOMLEFT", 2, 1); nt:SetText("Un objet acheté et pas encore revendu compte comme une dépense. Clic sur une activité : voir ses objets.")
+        local h0 = Label(t, 10, C.chalk, "LEFT"); h0:SetPoint("TOPLEFT", 14, -8); h0:SetText("ACTIVITÉ")
+        for i, x in ipairs({ "DÉPENSÉ", "ENCAISSÉ", "BÉNÉFICE" }) do local h = Label(t, 10, C.chalk, "RIGHT"); h:SetPoint("TOPRIGHT", -18 - (3 - i) * 170, -8); h:SetText(x) end
+        for i, c in ipairs(ACT) do
+            local r = CreateFrame("Button", nil, t); B.act[i] = r; r:SetHeight(29); r:SetPoint("TOPLEFT", 0, -25 - (i - 1) * 29); r:SetPoint("TOPRIGHT", 0, -25 - (i - 1) * 29)
+            local bg = r:CreateTexture(nil, "BACKGROUND"); bg:SetAllPoints(); bg:SetColorTexture(1, 1, 1, i % 2 == 1 and 0.03 or 0)
+            local hl = r:CreateTexture(nil, "BACKGROUND", nil, 1); hl:SetAllPoints(); hl:SetColorTexture(1, 1, 1, 0.06); hl:Hide()
+            local n = Label(r, 13, C.text, "LEFT"); n:SetPoint("LEFT", 14, 0); n:SetText(c[2])
+            r.f = {}
+            for j = 1, 3 do r.f[j] = Label(r, 13, C.text, "RIGHT"); r.f[j]:SetPoint("RIGHT", -18 - (3 - j) * 170, 0) end
+            r:SetScript("OnEnter", function(self)
+                hl:Show()
+                local T = EtchebestCookMasterTip
+                T:SetOwner(self, "ANCHOR_TOP"); T:AddLine(c[2], 1, 1, 1)
+                T:AddLine(c[1] == "dez" and "Dépensé : les objets achetés pour le dez et les compos. Encaissé : les compos vendues." or c[1] == "craft" and "Ce que tu fabriques, et les composants achetés pour ça." or c[1] == "compo" and "Composants surtout revendus tels quels, et cuirs bruts." or "Tout le reste : achat-revente, objets trouvés, achats pour toi.", 0.8, 0.8, 0.8, true)
+                T:AddLine("Ce que tu n'as pas encore revendu compte comme une dépense. Clic : voir les objets.", 1, 0.7, 0.36, true); T:Show()
+            end)
+            r:SetScript("OnLeave", function() hl:Hide(); EtchebestCookMasterTip:Hide() end)
+            r:SetScript("OnClick", function() B.kind.obj = c[1]; EtchebestCookMasterTip:Hide(); B.Page("obj") end)
+        end
+        p:SetScript("OnSizeChanged", function() Fit(); if p:IsShown() and B.T then B.PaintVue() end end)
+        -- par objet et historique
+        local q = CreateFrame("Frame", nil, bv); bv.lst = q; q:SetPoint("TOPLEFT", 0, -34); q:SetPoint("BOTTOMRIGHT", 0, 16)
+        if ROUND then Hooks.FxPanel(q, 0, 0, 0, 0) end
+        bv.kb = {}
+        for i = 1, 6 do
+            local b = FlatButton(q, 54, 20, ""); bv.kb[i] = b
+            if i == 1 then b:SetPoint("TOPLEFT", 13, -11) else b:SetPoint("LEFT", bv.kb[i - 1], "RIGHT", 5, 0) end
+            b:SetScript("OnClick", function() B.kind[B.page] = b.k; B.top = 0; B.Refresh() end)
+        end
+        local eb = CreateFrame("EditBox", nil, q, "BackdropTemplate"); bv.eb = eb
+        eb:SetSize(190, 20); eb:SetPoint("TOPRIGHT", -13, -11); eb:SetAutoFocus(false); eb:SetMaxLetters(60)
+        SetFontSafe(eb, 12); eb:SetTextColor(unpack(C.text)); eb:SetTextInsets(10, 10, 0, 0); Skin(eb, C.panel, C.border)
+        local ph = Label(eb, 11, C.muted, "LEFT"); ph:SetPoint("LEFT", 10, 0); ph:SetText("Chercher un objet")
+        eb:SetScript("OnTextChanged", function(self)
+            B.q = self:GetText() or ""
+            ph:SetShown(B.q == "" and not self:HasFocus()); B.top = 0
+            if B.T and DB.tab == "journal" and q:IsShown() then B.PaintList() end
+        end)
+        eb:SetScript("OnEditFocusGained", function(self) ph:Hide(); self:SetBackdropBorderColor(unpack(C.accent)) end)
+        eb:SetScript("OnEditFocusLost", function(self) ph:SetShown(B.q == ""); self:SetBackdropBorderColor(unpack(C.border)) end)
+        eb:SetScript("OnEnterPressed", eb.ClearFocus)
+        eb:SetScript("OnEscapePressed", function(self) self:SetText(""); self:ClearFocus() end)
+        bv.count = Label(q, 10, C.muted, "RIGHT"); bv.count:SetPoint("RIGHT", eb, "LEFT", -12, 0)
+        local hr = CreateFrame("Frame", nil, q); bv.hr = hr; hr:SetPoint("TOPLEFT", 0, -44); hr:SetPoint("TOPRIGHT", 0, -44); hr:SetHeight(18)
+        local hn = Label(hr, 10, C.chalk, "LEFT"); hn:SetPoint("LEFT", 47, 0); hn:SetText("OBJET")
+        bv.hd = {}
+        for _, c in ipairs(COLO) do
+            local h = CreateFrame("Button", nil, hr); h:SetSize(c[3], 18); h:SetPoint("RIGHT", -c[2], 0); bv.hd[c[1]] = h
+            h.fs = Label(h, 10, C.chalk, "RIGHT"); h.fs:SetPoint("RIGHT", 0, 0); h.fs:SetText(c[4])
+            h:SetScript("OnClick", function() if B.sort == c[1] then B.up = not B.up else B.sort, B.up = c[1], nil end B.top = 0; B.PaintList() end)
+        end
+        bv.list = CreateFrame("Frame", nil, q); bv.list:SetPoint("TOPLEFT", 0, -66); bv.list:SetPoint("BOTTOMRIGHT", 0, 4)
+        bv.list:EnableMouseWheel(true)
+        bv.list:SetScript("OnMouseWheel", function(_, d)
+            local n = math.max(0, math.min(B.maxTop or 0, B.top - d * 3))
+            if n ~= B.top then B.top = n; B.PaintList() end
+        end)
+        bv.list:SetScript("OnSizeChanged", function() if q:IsShown() and B.T then B.PaintList() end end)
+        local lines = CreateFrame("Frame", nil, q); bv.lines = lines; lines:SetAllPoints(bv.list); lines:SetFrameLevel(bv.list:GetFrameLevel() + 3)
+        for _, c in ipairs(COLO) do
+            local x = lines:CreateTexture(nil, "OVERLAY"); x:SetColorTexture(C.chalk[1], C.chalk[2], C.chalk[3], 0.14); x:SetWidth(1); NoSnap(x)
+            x:SetPoint("TOPRIGHT", -(c[2] + c[3] + 7), -8); x:SetPoint("BOTTOMRIGHT", -(c[2] + c[3] + 7), 8)
+        end
+        bv.none = Label(q, 12, C.muted, "CENTER"); bv.none:SetPoint("CENTER", 0, -10)
+        bv.note = Label(q, 10, C.muted, "LEFT"); bv.note:SetPoint("TOPLEFT", q, "BOTTOMLEFT", 2, -3)
+        -- crafts
+        local k = CreateFrame("Frame", nil, bv); bv.cra = k; k:SetPoint("TOPLEFT", 0, -34); k:SetPoint("BOTTOMRIGHT")
+        bv.old = FlatButton(bv, 104, 24, "Derniers crafts"); bv.old:SetPoint("LEFT", bv.pg[#PAGES], "RIGHT", 13, 0)
+        bv.old:SetScript("OnClick", function() B.old = not B.old or nil; B.Place(); B.Refresh() end)
+        bv.ccard = {}
+        local cw = ((Hooks.Num(k:GetWidth()) or 909) - 16) / 3
+        for i, x in ipairs({ { "Encaissé", "Objets vendus", "Recettes différentes" }, { "Coût de ces objets", "Payé en moyenne", "Composants trouvés" }, { "Gain des crafts", "Le plus rentable", "Le moins rentable" } }) do
+            local f = CreateFrame("Frame", nil, k); f:SetHeight(86); bv.ccard[i] = f
+            if ROUND then Hooks.FxPanel(f, 0, 0, 0, 0) end
+            local t = Label(f, 11, C.muted, "LEFT"); t:SetPoint("TOPLEFT", 14, -8); t:SetText(x[1])
+            f.v = Label(f, 22, C.text, "LEFT"); f.v:SetPoint("TOPLEFT", 14, -21); f.f = {}
+            for j = 1, 2 do
+                local a = Label(f, 11, C.muted, "LEFT"); a:SetPoint("TOPLEFT", 14, -34 - j * 16); a:SetText(x[j + 1])
+                f.f[j] = Label(f, 11, C.text, "RIGHT"); f.f[j]:SetPoint("TOPRIGHT", -14, -34 - j * 16); f.f[j]:SetWidth(160); f.f[j]:SetWordWrap(false)
+            end
+        end
+        local function CFit() cw = ((Hooks.Num(k:GetWidth()) or 909) - 16) / 3; for i, f in ipairs(bv.ccard) do f:SetPoint("TOPLEFT", (i - 1) * (cw + 8), 0); f:SetWidth(cw) end end
+        CFit()
+        local z = Panel(k, 94); z:SetPoint("BOTTOMRIGHT", 0, 16)
+        local zn = Label(z, 10, C.chalk, "LEFT"); zn:SetPoint("TOPLEFT", 47, -10); zn:SetText("OBJET FABRIQUÉ")
+        bv.chd = {}
+        for _, c in ipairs(CCOL) do
+            local h = CreateFrame("Button", nil, z); h:SetSize(c[3], 18); h:SetPoint("TOPRIGHT", -c[2], -6); bv.chd[c[1]] = h
+            h.fs = Label(h, 10, C.chalk, c[1] == "a" and "CENTER" or "RIGHT"); h.fs:SetPoint(c[1] == "a" and "CENTER" or "RIGHT", c[1] == "a" and 4 or 0, 0); h.fs:SetText(c[4])
+            h:SetScript("OnClick", function() if (B.csort or "g") == c[1] then B.cup = not B.cup else B.csort, B.cup = c[1], nil end B.ctop = 0; B.PaintCra() end)
+        end
+        bv.clist = CreateFrame("Frame", nil, z); bv.clist:SetPoint("TOPLEFT", 0, -28); bv.clist:SetPoint("BOTTOMRIGHT", 0, 3)
+        bv.clist:EnableMouseWheel(true)
+        bv.clist:SetScript("OnMouseWheel", function(_, d)
+            local n = math.max(0, math.min(B.cmax or 0, (B.ctop or 0) - d * 3))
+            if n ~= B.ctop then B.ctop = n; B.PaintCra() end
+        end)
+        k:SetScript("OnSizeChanged", function() CFit(); if k:IsShown() and B.T and not B.old then B.PaintCra() end end)
+        bv.cnone = Label(z, 12, C.muted, "CENTER"); bv.cnone:SetPoint("CENTER", 0, 0); bv.cnone:SetText("Aucun craft vendu sur cette période.")
+        local kn = Label(k, 10, C.muted, "LEFT"); kn:SetPoint("BOTTOMLEFT", 2, 1); kn:SetText("Gain : vente moins prix payé des composants. Conseil : aux prix actuels de l'HV, « à refaire » à partir de 10 % de marge. Clic sur un objet : ses composants.")
+        -- dez : payé, reçu, gain
+        local e = Panel(bv, 34, 58); bv.dez = e; bv.eq = {}
+        for i, x in ipairs({ { "Valeur des compos reçues", 18 }, { "", 232 }, { "Gain des dez", 480 }, { "Dez gagnants", 700 } }) do
+            local l = Label(e, 11, C.muted, "LEFT"); l:SetPoint("TOPLEFT", x[2], -9); l:SetText(x[1])
+            local v = Label(e, 19, C.text, "LEFT"); v:SetPoint("TOPLEFT", x[2], -25)
+            bv.eq[i] = { l = l, v = v }
+        end
+        for i, x in ipairs({ "—", "=" }) do local l = Label(e, 19, C.muted, "LEFT"); l:SetPoint("TOPLEFT", i == 1 and 200 or 448, -25); l:SetText(x) end
+    end
+end
+Hooks.InitBil()
 
 -- Champ de recherche de l'onglet Recettes
 Hooks.BuildSearch = function()
@@ -5909,14 +9234,20 @@ local function CreateUI()
         tx = 19
     end
     frame.tabX = tx
-    for _, t in ipairs({ { "list", "Recettes" }, { "de", "Désenchantement" }, { "journal", "Journal" }, { "options", "Options" } }) do
+    for _, t in ipairs({ { "list", "Recettes" }, { "de", "Désenchantement" }, { "sell", "Vendre" }, { "journal", "Bilan" }, { "options", "Options" } }) do
         local tb = MakeTab(frame, t[2])
-        tb:SetPoint("TOPLEFT", tx, Hooks.fx and -61 or -58)
+        tb:SetPoint("TOPLEFT", tx, Hooks.fx and -61 or -58); tb.px = tx
         if ROUND then local tw = t[1] == "de" and 128 or 84; tb:SetWidth(tw); tx = tx + tw + 2 else tx = tx + tb:GetWidth() + 6 end
         local key = t[1]
         frame.tabOrder[#frame.tabOrder + 1] = key
         tb:SetScript("OnClick", function() SetTab(key, true) end)
         frame.tabs[key] = tb
+    end
+
+    if Hooks.fx then
+        local ln = frame:CreateTexture(nil, "OVERLAY"); ln:SetTexture(FLAT); ln:SetHeight(2); frame.tabLine = ln
+        local function P() local a = frame.tabs[DB.tab] and AccFor(frame.tabs[DB.tab]) or C.accent; PaintTex(ln, a[1], a[2], a[3], 1) end
+        P(); OnAccent(P)
     end
 
     -- Barre d'outils
@@ -6327,6 +9658,11 @@ local function CreateUI()
     end
     frame:EnableMouseWheel(true)
     frame:SetScript("OnMouseWheel", function(_, delta)
+        if DB.tab == "journal" and Hooks.Bil.page == "dez" then
+            local o = frame.dv.sf
+            o:SetVerticalScroll(math.max(0, math.min(math.max(0, frame.dv.content:GetHeight() - o:GetHeight()), o:GetVerticalScroll() - delta * 76)))
+            return
+        end
         if DB.tab == "journal" and frame.jSF then
             local o = frame.jSF
             local max = math.max(0, frame.jContent:GetHeight() - o:GetHeight())
@@ -6406,6 +9742,8 @@ local function CreateUI()
     BuildOptions()
     BuildJournal()
     Hooks.BuildDez()
+    Hooks.Sell.Build()
+    Hooks.Bil.Build()
     ApplyAppearance()
     SetTab(DB.tab)
 
@@ -6415,6 +9753,8 @@ local function CreateUI()
         self:SetScale(math.max(60, math.min(160, tonumber(DB.scale) or 100)) / 100 * (0.95 + 0.05 * t))
     end
     frame:SetScript("OnShow", function(self)
+        Hooks.FontCheck(true)
+        if Hooks.MiniOff then Hooks.MiniOff() end   -- la grande fenêtre remplace la mini
         if DB.animations ~= false then self.aApply(self, 0); self.aCur = 0; AnimTo(self, 1) end
         state.stagger = true
         Refresh()
@@ -7115,6 +10455,11 @@ ev:SetScript("OnEvent", function(_, event, arg1, arg2, arg3)
                 DB.fojjiV1 = true; DB.rainbow = false
                 DB.theme = "fojji"; DB.accent = nil; DB.accentPreset = nil
             end
+            if DB.theme == "systeme" then   -- retour de la 7.40.0 : l'ancien skin et sa couleur
+                local o = type(DB.accBy) == "table" and DB.accBy.fojji or {}
+                DB.theme, DB.accent, DB.accentPreset = "fojji", o[1], o[2]
+            end
+            DB.sysV1 = nil
             ApplyTheme(DB.theme)
             if ROUND then Hooks.SetRowH(34, 47) end
             if type(DB.accent) == "table" and DB.accent[1] then
@@ -7143,7 +10488,13 @@ ev:SetScript("OnEvent", function(_, event, arg1, arg2, arg3)
     elseif event == "AUCTION_HOUSE_CLOSED" then
         C_Timer.After(0.3, Refresh)
     elseif event == "GET_ITEM_INFO_RECEIVED" or event == "BAG_UPDATE_DELAYED" then
+        if event == "GET_ITEM_INFO_RECEIVED" and Hooks.rareWait[arg1] then   -- fiche arrivée : couleur du nom à jour
+            Hooks.rareWait[arg1] = false
+            if not state.rareSoon then state.rareSoon = true; C_Timer.After(0.5, function() state.rareSoon = nil; Refresh(); Hooks.TipAgain() end) end
+        end
+        if event == "GET_ITEM_INFO_RECEIVED" and Hooks.Bil.wait[arg1] then Hooks.Bil.wait[arg1] = nil; Hooks.JournalChanged() end
         if event == "BAG_UPDATE_DELAYED" or state.dePending then Hooks.DezSoon() end
+        if event == "BAG_UPDATE_DELAYED" then Hooks.SellSoon() end
         if shop.frame and shop.frame:IsShown() then ShopRefreshSoon() end
     elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
         if arg1 == "player" and arg3 then RecordCraft(arg3) end

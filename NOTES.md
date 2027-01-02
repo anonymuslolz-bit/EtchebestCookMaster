@@ -1,3 +1,8 @@
-- Recettes : la liste n'est plus vide quand TSM n'a pas de données de ventes ; le filtre « Vendus/jour min » est alors ignoré et l'addon le dit
-- Recettes : si tes filtres cachent tout, le message explique lequel baisser
-- Acheter : le scan auto repart après 5 secondes quand tu cherches les bleus sans les verts
+- Nouvel onglet Bilan : vue d'ensemble, gain par objet, historique, dez et crafts
+- Page Crafts : vrai coût des composants, marge actuelle et conseil pour chaque objet fabriqué
+- Ventes, achats et désenchantements passés repris de TSM s'il est installé
+- Onglet Vendre : prix conseillé et mise en vente depuis les sacs
+- Infobulle des objets : valeur au dez, à l'HV et au marchand
+- Casino du dez avec de nouveaux effets néon, et animations dans tout l'addon
+- Scan de l'HV plus rapide, plages de niveau, mini fenêtre et touche d'achat
+- Le filtre Vendus/jour s'applique aussi aux postes de travail (forge arcanique...)

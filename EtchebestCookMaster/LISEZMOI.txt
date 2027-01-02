@@ -1,4 +1,4 @@
-Etchebest CookMaster 7.28.3 (WoW Forever, client 1.60.x)
+Etchebest CookMaster 7.45.0 (WoW Forever, client 1.60.x)
 
 INSTALLATION
 1. Ferme complètement le jeu.
